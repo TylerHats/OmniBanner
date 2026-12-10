@@ -1501,7 +1501,7 @@
             if (proxyEl) proxyEl.checked = Boolean(brandCache.allow_proxy_auth);
             if (hdrEl) hdrEl.value = brandCache.proxy_auth_header || "X-authentik-username";
             if (grpHdrEl) grpHdrEl.value = brandCache.proxy_auth_groups_header || "X-authentik-groups";
-            if (trustEl) trustEl.value = brandCache.trusted_proxy_ips || "127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16";
+            if (trustEl) trustEl.value = brandCache.trusted_proxy_ips || "127.0.0.1,::1";
             if (admGrpEl) admGrpEl.value = brandCache.proxy_admin_groups || "";
             if (edGrpEl) edGrpEl.value = brandCache.proxy_editor_groups || "";
 

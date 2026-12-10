@@ -2,21 +2,34 @@ FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    OMNIBANNER_DATA_DIR=/app/data
+    OMNIBANNER_DATA_DIR=/app/data \
+    PORT=8000
 
 WORKDIR /app
 
 COPY service/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
+# Unprivileged runtime user (uid/gid 10001)
+RUN groupadd --system --gid 10001 omnibanner \
+    && useradd --system --uid 10001 --gid omnibanner --no-create-home --shell /usr/sbin/nologin omnibanner
+
 COPY service/ /app/
 COPY omnibanner.zip /app/omnibanner.zip
-RUN mkdir -p /app/data /app/static/uploads
+RUN mkdir -p /app/data /app/static/uploads \
+    && chmod 0755 /app/docker-entrypoint.sh \
+    && chown -R omnibanner:omnibanner /app/data /app/static/uploads
+
+USER omnibanner
 
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)" || exit 1
+    CMD python -c "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/api/health' % os.environ.get('PORT', '8000'), timeout=3)" || exit 1
 
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*"]
+ENTRYPOINT ["/app/docker-entrypoint.sh"]
 
+# Forwarded headers (X-Forwarded-For/Proto/Host) are NOT processed by uvicorn. OmniBanner
+# applies them itself, and only for peers listed in OMNIBANNER_TRUSTED_PROXIES.
+# (default: loopback only). See README "Reverse proxies & trusted proxies".
+CMD ["sh", "-c", "exec uvicorn main:app --host 0.0.0.0 --port \"${PORT}\" --no-proxy-headers"]

@@ -1021,6 +1021,159 @@ class OmniBannerTestSuite(unittest.TestCase):
         target_after = next(s for s in sites_after if s["domain"] == "wp-upd.example.com")
         self.assertFalse(target_after["update_available"])
 
+    # --- 13. Trusted-proxy handling: spoofed forwarded headers from untrusted peers are ignored ---
+
+    @staticmethod
+    def _fake_request(peer: str, headers: dict[str, str]):
+        from starlette.requests import Request as StarletteRequest
+
+        scope = {
+            "type": "http",
+            "method": "GET",
+            "path": "/",
+            "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()],
+            "client": (peer, 12345),
+            "server": ("omnibanner", 8000),
+            "scheme": "http",
+            "query_string": b"",
+        }
+        return StarletteRequest(scope)
+
+    def test_13_client_ip_ignores_forwarded_headers_from_untrusted_peers(self) -> None:
+        import netutil
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("OMNIBANNER_TRUSTED_PROXIES", None)
+            self.assertEqual(netutil.trusted_proxies_setting(), "127.0.0.1,::1")
+
+            # Untrusted peer: header is ignored, socket peer wins
+            req = self._fake_request("203.0.113.50", {"X-Forwarded-For": "1.2.3.4"})
+            self.assertEqual(main._client_ip(req), "203.0.113.50")
+            # RFC1918 peers are no longer implicitly trusted
+            req = self._fake_request("172.18.0.2", {"X-Forwarded-For": "1.2.3.4"})
+            self.assertEqual(main._client_ip(req), "172.18.0.2")
+            # Loopback peer (local reverse proxy): header honoured
+            req = self._fake_request("127.0.0.1", {"X-Forwarded-For": "198.51.100.7"})
+            self.assertEqual(main._client_ip(req), "198.51.100.7")
+            # No header / no client
+            self.assertEqual(main._client_ip(self._fake_request("203.0.113.50", {})), "203.0.113.50")
+
+        with patch.dict(os.environ, {"OMNIBANNER_TRUSTED_PROXIES": "172.18.0.0/16, 10.0.0.5"}):
+            # Configured proxy: right-most untrusted hop wins, so a client-prepended fake entry is ignored
+            req = self._fake_request("172.18.0.2", {"X-Forwarded-For": "6.6.6.6, 198.51.100.9, 10.0.0.5"})
+            self.assertEqual(main._client_ip(req), "198.51.100.9")
+            # Loopback no longer trusted once the operator overrides the list
+            req = self._fake_request("127.0.0.1", {"X-Forwarded-For": "198.51.100.7"})
+            self.assertEqual(main._client_ip(req), "127.0.0.1")
+
+        with patch.dict(os.environ, {"OMNIBANNER_TRUSTED_PROXIES": ""}):
+            req = self._fake_request("127.0.0.1", {"X-Forwarded-For": "198.51.100.7"})
+            self.assertEqual(main._client_ip(req), "127.0.0.1")
+
+        with patch.dict(os.environ, {"OMNIBANNER_TRUSTED_PROXIES": "*"}):
+            req = self._fake_request("203.0.113.50", {"X-Forwarded-For": "198.51.100.7"})
+            self.assertEqual(main._client_ip(req), "198.51.100.7")
+
+    def test_14_login_rate_limit_cannot_be_bypassed_with_spoofed_xff(self) -> None:
+        self._complete_default_setup()
+        attacker = TestClient(main.app, client=("203.0.113.77", 40000))
+        statuses = []
+        for i in range(25):
+            r = attacker.post(
+                "/api/login-step1",
+                json={"username": "admin", "password": "wrong-password"},
+                headers={"X-Forwarded-For": f"198.51.100.{i}"},  # new fake IP every request
+            )
+            statuses.append(r.status_code)
+        self.assertEqual(statuses[0], 401)
+        self.assertIn(429, statuses, "rate limit must key on the real peer, not X-Forwarded-For")
+        self.assertEqual(statuses[-1], 429)
+
+        # A different real peer behind a trusted proxy is limited per forwarded client IP
+        main._reset_rate_limiters()
+        proxy = TestClient(main.app, client=("127.0.0.1", 40001))
+        for i in range(25):
+            r = proxy.post(
+                "/api/login-step1",
+                json={"username": "admin", "password": "wrong-password"},
+                headers={"X-Forwarded-For": "198.51.100.200"},
+            )
+        self.assertEqual(r.status_code, 429)
+        other = proxy.post(
+            "/api/login-step1",
+            json={"username": "admin", "password": "wrong-password"},
+            headers={"X-Forwarded-For": "198.51.100.201"},
+        )
+        self.assertEqual(other.status_code, 401)
+
+    def test_15_proxy_auth_headers_rejected_from_untrusted_peer_even_with_spoofed_xff(self) -> None:
+        self._complete_default_setup()
+        self._login_admin()
+        # Defaults for a fresh install: proxy auth off and loopback-only trust list
+        brand = self.client.get("/api/brand").json()
+        self.assertFalse(brand["allow_proxy_auth"])
+        self.assertEqual(brand["trusted_proxy_ips"], "127.0.0.1,::1")
+
+        self.client.post("/api/brand", json={"allow_proxy_auth": True, "proxy_admin_groups": "ak-admins"})
+        self.client.post("/api/logout")
+
+        attacker = TestClient(main.app, client=("203.0.113.99", 54321))
+        spoof_headers = {
+            "X-authentik-username": "admin",
+            "X-authentik-groups": "ak-admins",
+            "X-Forwarded-For": "127.0.0.1",
+            "X-Forwarded-Host": "127.0.0.1",
+            "X-Real-IP": "127.0.0.1",
+        }
+        self.assertEqual(attacker.get("/api/me", headers=spoof_headers).status_code, 401)
+
+        # A private-range peer is not implicitly trusted anymore (explicit opt-in required)
+        lan = TestClient(main.app, client=("192.168.1.50", 54322))
+        self.assertEqual(lan.get("/api/me", headers=spoof_headers).status_code, 401)
+
+        # Loopback peer (default trusted proxy) is still accepted
+        ok = self.client.get(
+            "/api/me",
+            headers={"X-authentik-username": "bob", "X-authentik-groups": "ak-admins"},
+        )
+        self.assertEqual(ok.status_code, 200)
+        self.assertEqual(ok.json()["role"], "admin")
+
+        # Operator opts in to a private network explicitly
+        self.client.get("/api/me")  # no-op
+        db = database.SessionLocal()
+        try:
+            cfg = db.query(database.SystemConfig).first()
+            cfg.trusted_proxy_ips = "192.168.1.0/24"
+            db.commit()
+        finally:
+            db.close()
+        self.assertEqual(lan.get("/api/me", headers=spoof_headers).status_code, 200)
+
+    def test_16_forwarded_proto_and_host_only_trusted_from_trusted_peers(self) -> None:
+        import netutil
+
+        untrusted = self._fake_request("203.0.113.5", {"X-Forwarded-Proto": "https", "X-Forwarded-Host": "evil.example"})
+        self.assertEqual(netutil.forwarded_header(untrusted, "x-forwarded-proto"), "")
+        self.assertEqual(netutil.forwarded_header(untrusted, "x-forwarded-host"), "")
+        trusted = self._fake_request("127.0.0.1", {"X-Forwarded-Proto": "https"})
+        self.assertEqual(netutil.forwarded_header(trusted, "x-forwarded-proto"), "https")
+
+        # Public URL fallback must not take its host/scheme from untrusted forwarded headers
+        spoof = self._fake_request(
+            "203.0.113.5",
+            {"Host": "banners.internal", "X-Forwarded-Proto": "https", "X-Forwarded-Host": "evil.example"},
+        )
+        with patch.dict(os.environ, {"OMNIBANNER_PUBLIC_URL": ""}):
+            url = config_store.resolve_public_base_url(spoof, "")
+        self.assertEqual(url, "http://banners.internal")
+        behind_proxy = self._fake_request(
+            "127.0.0.1",
+            {"Host": "app:8000", "X-Forwarded-Proto": "https", "X-Forwarded-Host": "banners.example.com"},
+        )
+        with patch.dict(os.environ, {"OMNIBANNER_PUBLIC_URL": ""}):
+            self.assertEqual(config_store.resolve_public_base_url(behind_proxy, ""), "https://banners.example.com")
+
 
 if __name__ == "__main__":
     unittest.main()
