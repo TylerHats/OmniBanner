@@ -115,12 +115,26 @@ def sanitize_hex_color(value: Optional[str], default: str = "#8b5cf6") -> str:
     return default
 
 
+# Custom CSS is capped and matched with bounded patterns so a crafted value
+# can't trigger super-linear regex backtracking (ReDoS).
+_MAX_CUSTOM_CSS_LENGTH = 20000
+_STYLE_TAG_RE = re.compile(r"<\s{0,16}/?\s{0,16}style\b[^<>]{0,512}>?", re.IGNORECASE)
+_CSS_EXPRESSION_RE = re.compile(r"expression\s{0,16}\(", re.IGNORECASE)
+
+
 def sanitize_custom_css(css: Optional[str]) -> str:
     """Strip closing style tags and dangerous CSS expressions."""
     if not css:
         return ""
-    cleaned = re.sub(r"</?\s*style[^>]*>", "", css, flags=re.IGNORECASE)
-    cleaned = re.sub(r"expression\s*\(", "", cleaned, flags=re.IGNORECASE)
+    cleaned = css[:_MAX_CUSTOM_CSS_LENGTH]
+    # Repeat until stable so nested fragments like "</sty</style>le>" can't
+    # reassemble into a tag after one pass.
+    while True:
+        previous = cleaned
+        cleaned = _STYLE_TAG_RE.sub("", cleaned)
+        cleaned = _CSS_EXPRESSION_RE.sub("", cleaned)
+        if cleaned == previous:
+            break
     return cleaned.strip()
 
 

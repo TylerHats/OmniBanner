@@ -3,7 +3,7 @@
  * Plugin Name: OmniBanner
  * Plugin URI: https://github.com/TylerHats/OmniBanner
  * Description: Connect your WordPress site to a self-hosted OmniBanner server using a one-time onboarding link to display cache-safe scheduled notices.
- * Version: 2.1.0
+ * Version: 2.1.1
  * Requires at least: 5.8
  * Requires PHP: 7.4
  * Author: Tyler Hatfield
@@ -17,7 +17,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('OMNIBANNER_VERSION', '2.1.0');
+define('OMNIBANNER_VERSION', '2.1.1');
 
 class OmniBannerPlugin {
 

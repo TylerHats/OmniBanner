@@ -4,7 +4,7 @@ Tags: banner, announcement, maintenance, uptime kuma, notification
 Requires at least: 5.8
 Tested up to: 6.8
 Requires PHP: 7.4
-Stable tag: 2.1.0
+Stable tag: 2.1.1
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -53,6 +53,9 @@ No. WordPress outputs static script configuration for the OmniBanner endpoint, a
 No. Nothing is sent externally until you connect your own self-hosted OmniBanner server.
 
 == Changelog ==
+
+= 2.1.1 =
+* Maintenance release that keeps the plugin version in step with the OmniBanner 2.1.1 server (security patches to the server and Docker image). No functional changes to the plugin.
 
 = 2.1.0 =
 * Added self-hosted WordPress plugin updates directly from your connected OmniBanner server (`Update URI: false`, native Plugins auto-update toggle, changelog modal, and SHA-256 package checksum verification).

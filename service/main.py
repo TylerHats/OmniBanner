@@ -119,7 +119,7 @@ _CSRF_EXEMPT_PREFIXES = (
     "/api/inbound/",
 )
 _VALID_ROLES = ("admin", "editor", "viewer")
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.1"
 _PLUGIN_ARTIFACT_CACHE: dict[str, Any] = {"cache_key": None, "artifact": None}
 
 
