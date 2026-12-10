@@ -9,7 +9,6 @@ import fnmatch
 import hashlib
 import html as html_lib
 import io
-import ipaddress
 import json
 import os
 import re
@@ -29,6 +28,7 @@ from sqlalchemy.orm import Session
 
 import auth
 import kuma
+import netutil
 import smtp
 import webhooks
 from analytics_buffer import analytics_buffer, banner_cache
@@ -493,7 +493,7 @@ async def security_cors_csrf_middleware(request: Request, call_next):
         cookie_token = request.cookies.get("access_token")
         if cookie_token and not auth_header.startswith("Bearer "):
             expected_host = (
-                (request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc)
+                (netutil.forwarded_header(request, "x-forwarded-host") or request.headers.get("host") or request.url.netloc)
                 .split(",")[0]
                 .strip()
                 .lower()
@@ -546,16 +546,18 @@ def _fmt_utc(dt: Optional[datetime]) -> Optional[str]:
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+# Forward-Auth proxy trust default: loopback only. Operators must opt in to wider ranges.
+DEFAULT_TRUSTED_PROXY_IPS = "127.0.0.1,::1"
+
+
 def _client_ip(request: Request) -> str:
-    xff = request.headers.get("x-forwarded-for")
-    if xff:
-        return xff.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
+    """Real client IP; X-Forwarded-For is only honoured from OMNIBANNER_TRUSTED_PROXIES peers."""
+    return netutil.client_ip(request)
 
 
 def _set_session_cookie(response: Response, request: Request, token: str) -> None:
     is_https = request.url.scheme == "https" or (
-        request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower() == "https"
+        netutil.forwarded_header(request, "x-forwarded-proto").split(",")[0].strip().lower() == "https"
     )
     response.set_cookie(
         key="access_token",
@@ -597,7 +599,7 @@ def _get_brand_context(db: Session, user: Optional[User] = None) -> dict[str, An
         "allow_proxy_auth": bool(config.allow_proxy_auth),
         "proxy_auth_header": config.proxy_auth_header or "X-authentik-username",
         "proxy_auth_groups_header": config.proxy_auth_groups_header or "X-authentik-groups",
-        "trusted_proxy_ips": config.trusted_proxy_ips or "127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
+        "trusted_proxy_ips": config.trusted_proxy_ips or DEFAULT_TRUSTED_PROXY_IPS,
         "proxy_admin_groups": config.proxy_admin_groups or "",
         "proxy_editor_groups": config.proxy_editor_groups or "",
         "public_status_page": bool(config.public_status_page if config.public_status_page is not None else True),
@@ -889,25 +891,7 @@ def _serialize_oidc_provider(p: OIDCProvider) -> dict[str, Any]:
 
 
 def _is_trusted_proxy_ip(client_host: Optional[str], trusted_csv: str) -> bool:
-    if not client_host:
-        return False
-    entries = [e.strip() for e in (trusted_csv or "").split(",") if e.strip()]
-    if "*" in entries:
-        return True
-    if client_host == "testclient":
-        return ("testclient" in entries) or ("127.0.0.1" in entries)
-    try:
-        addr = ipaddress.ip_address(client_host)
-    except ValueError:
-        return client_host in entries
-    for entry in entries:
-        try:
-            if addr in ipaddress.ip_network(entry, strict=False):
-                return True
-        except ValueError:
-            if client_host == entry:
-                return True
-    return False
+    return netutil.is_trusted_proxy_ip(client_host, trusted_csv)
 
 
 def _parse_proxy_groups(raw: Optional[str]) -> set[str]:
@@ -1701,7 +1685,7 @@ async def _start_oidc_login(request: Request, db: Session, slug: Optional[str] =
 
     resp = RedirectResponse(url=auth_url, status_code=302)
     is_https = request.url.scheme == "https" or (
-        request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower() == "https"
+        netutil.forwarded_header(request, "x-forwarded-proto").split(",")[0].strip().lower() == "https"
     )
     resp.set_cookie(
         key="oidc_tx",

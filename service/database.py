@@ -112,7 +112,7 @@ class SystemConfig(Base):
     allow_proxy_auth = Column(Boolean, default=False)
     proxy_auth_header = Column(String, default="X-authentik-username")
     proxy_auth_groups_header = Column(String, default="X-authentik-groups")
-    trusted_proxy_ips = Column(String, default="127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16")
+    trusted_proxy_ips = Column(String, default="127.0.0.1,::1")
     proxy_admin_groups = Column(String, default="")
     proxy_editor_groups = Column(String, default="")
     public_status_page = Column(Boolean, default=True)
