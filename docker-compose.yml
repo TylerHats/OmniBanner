@@ -4,13 +4,25 @@ services:
     build: .
     container_name: omnibanner
     restart: unless-stopped
+    # Bind to loopback if a reverse proxy on the same host fronts OmniBanner
+    # (e.g. "127.0.0.1:8000:8000"). Publishing 8000 on all interfaces exposes the app directly.
     ports:
       - "8000:8000"
     environment:
       - OMNIBANNER_SECRET_KEY=${OMNIBANNER_SECRET_KEY:-}
       - OMNIBANNER_PUBLIC_URL=${OMNIBANNER_PUBLIC_URL:-http://localhost:8000}
       - OMNIBANNER_DATA_DIR=/app/data
-      # Optional PostgreSQL override:
+      # Reverse-proxy IPs/CIDRs whose X-Forwarded-For / -Proto / -Host headers are believed
+      # (default: 127.0.0.1,::1). Set this to your proxy's address/network, e.g. the Docker
+      # network subnet. Never "*" while port 8000 is published to untrusted networks.
+      - OMNIBANNER_TRUSTED_PROXIES=${OMNIBANNER_TRUSTED_PROXIES:-127.0.0.1,::1}
+      # Optional: custom SQLite file path (default: $OMNIBANNER_DATA_DIR/omnibanner.db)
+      # - OMNIBANNER_DB_PATH=/app/data/omnibanner.db
+      # Optional: set to 1 to NOT run the background notification scheduler (scheduled
+      # email / webhook / Uptime Kuma notifications) in this process. By default one process
+      # per data directory takes a lock (.scheduler.lock) and runs it.
+      # - OMNIBANNER_DISABLE_SCHEDULER=1
+      # Optional PostgreSQL override (driver psycopg v3 is bundled):
       # - OMNIBANNER_DATABASE_URL=postgresql+psycopg://user:pass@postgres:5432/omnibanner
     volumes:
       - omnibanner_data:/app/data
@@ -19,4 +31,3 @@ services:
 volumes:
   omnibanner_data:
   omnibanner_uploads:
-
