@@ -88,7 +88,7 @@ RELOAD_FLAG=""
 if [ "${OMNIBANNER_RELOAD:-0}" = "1" ]; then
     RELOAD_FLAG="--reload"
 fi
-exec .venv/bin/uvicorn main:app --host 0.0.0.0 --port "${PORT:-8000}" --proxy-headers --forwarded-allow-ips="*" $RELOAD_FLAG
+exec .venv/bin/uvicorn main:app --host 0.0.0.0 --port "${PORT:-8000}" --no-proxy-headers $RELOAD_FLAG
 EOF
 chmod +x run.sh
 

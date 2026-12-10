@@ -14,6 +14,8 @@ from urllib.parse import urlparse
 
 from cryptography.fernet import Fernet, InvalidToken
 
+import netutil
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("OMNIBANNER_DATA_DIR", os.path.join(BASE_DIR, "data"))
 UPLOADS_DIR = os.path.join(BASE_DIR, "static", "uploads")
@@ -243,8 +245,8 @@ def resolve_public_base_url(request, config_public_url: str = "") -> str:
     if request is None:
         return "http://localhost:8000"
 
-    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",")[0].strip()
-    host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip()
+    proto = (netutil.forwarded_header(request, "x-forwarded-proto") or request.url.scheme or "http").split(",")[0].strip()
+    host = (netutil.forwarded_header(request, "x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip()
     if host:
         return f"{proto}://{host}".rstrip("/")
 
