@@ -36,7 +36,7 @@ docker run -d --name omnibanner \
   tylerhats/omnibanner:latest
 ```
 
-> **Release automation:** publishing a GitHub Release builds the multi-arch (`linux/amd64` + `linux/arm64`) image with GitHub Actions and pushes it to Docker Hub as `tylerhats/omnibanner:X.Y.Z`, `:X.Y`, `:X` and `:latest` (stable releases only; pre-releases only get their exact tag).
+> **Release automation:** publishing a GitHub Release builds the multi-arch (`linux/amd64` + `linux/arm64`) image with GitHub Actions and pushes it to Docker Hub (`tylerhats/omnibanner`) and GitHub Container Registry (`ghcr.io/tylerhats/omnibanner`) with the same tags: `:X.Y.Z`, `:X.Y`, `:X` and `:latest` (stable releases only; pre-releases only get their exact tag).
 
 Or using Docker Compose:
 
