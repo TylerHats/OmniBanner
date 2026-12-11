@@ -150,6 +150,7 @@ Copy the `<script src="https://banners.example.com/embed.js" data-api="https://b
 ## Development & Tests
 
 ```bash
+pip install -r service/requirements.txt   # the tests import the app's dependencies
 python3 -m py_compile service/*.py
 python3 -m unittest discover -s service/tests -v
 php -l wp-plugin/omnibanner.php
