@@ -4,6 +4,13 @@
   <img src="service/static/brand/logo.png" alt="OmniBanner Logo" width="140" height="140" style="border-radius: 12px;" />
 </p>
 
+<p align="center">
+  <a href="https://github.com/TylerHats/OmniBanner/releases/latest"><img src="https://img.shields.io/github/v/release/TylerHats/OmniBanner?style=flat-square&labelColor=11161F&label=Release&color=10B981&logo=github" alt="Latest release" /></a>
+  <a href="https://github.com/TylerHats/OmniBanner/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/TylerHats/OmniBanner/ci.yml?branch=main&style=flat-square&labelColor=11161F&label=Build&logo=github" alt="Build status" /></a>
+  <a href="https://hub.docker.com/r/tylerhats/omnibanner"><img src="https://img.shields.io/docker/pulls/tylerhats/omnibanner?style=flat-square&labelColor=11161F&label=Docker%20pulls&color=2563EB&logo=docker" alt="Docker Hub pulls" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/TylerHats/OmniBanner?style=flat-square&labelColor=11161F&label=License&color=F59E0B" alt="License" /></a>
+</p>
+
 OmniBanner is a self-hosted notice banner control plane (Python / FastAPI) with a companion **WordPress plugin** and **universal JS embed**. Schedule announcements, maintenance windows, and outage alerts centrally across all connected sites without breaking full-page caching.
 
 ---
