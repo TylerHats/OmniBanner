@@ -21,4 +21,5 @@ foreach ($omnibanner_options as $option_name) {
 }
 
 delete_transient('omnibanner_update_manifest');
+wp_clear_scheduled_hook('omnibanner_scheduled_heartbeat');
 

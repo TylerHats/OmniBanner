@@ -9,8 +9,7 @@
     const domain = String(OmniBannerConf.domain || window.location.hostname || "");
     const siteId = OmniBannerConf.site_id ? Number(OmniBannerConf.site_id) : 0;
     const localSiteConfig = OmniBannerConf.site_config || {};
-    const isLoggedIn = Boolean(OmniBannerConf.is_logged_in);
-    const userRoles = Array.isArray(OmniBannerConf.user_roles) ? OmniBannerConf.user_roles : [];
+    const ajaxUrl = OmniBannerConf.ajax_url ? String(OmniBannerConf.ajax_url) : "";
 
     const ALLOWED_TAGS = new Set(["A", "STRONG", "B", "EM", "I", "U", "S", "CODE", "SPAN", "BR"]);
 
@@ -91,22 +90,23 @@
             domain: domain,
             site_id: siteId || null
         });
+        try {
+            if (navigator.sendBeacon && typeof Blob === "function") {
+                if (navigator.sendBeacon(url, new Blob([payload], { type: "text/plain" }))) {
+                    return;
+                }
+            }
+        } catch (e) {}
         if (typeof fetch === "function") {
             fetch(url, {
                 method: "POST",
-                headers: { "Content-Type": "application/json" },
+                headers: { "Content-Type": "text/plain" },
                 body: payload,
                 mode: "cors",
                 credentials: "omit",
                 keepalive: true
             }).catch(function () {});
-            return;
         }
-        try {
-            if (navigator.sendBeacon) {
-                navigator.sendBeacon(url, payload);
-            }
-        } catch (e) {}
     }
 
     function formatRemaining(endIso) {
@@ -258,60 +258,145 @@
         }
     }
 
-    function boot() {
+    function hasCookie(name) {
+        if (!document.cookie) return false;
+        const prefix = name + "=";
+        return document.cookie.split(";").some(function (part) {
+            const trimmed = part.trim();
+            return trimmed.indexOf(prefix) === 0 && trimmed.slice(prefix.length) === "1";
+        });
+    }
+
+    function hasLoginSignal() {
+        if (hasCookie("omnibanner_logged_in")) return true;
+        if (document.body && document.body.classList && document.body.classList.contains("logged-in")) return true;
+        if (document.getElementById("wpadminbar")) return true;
+        return false;
+    }
+
+    function siteConfigNeedsContext(cfg) {
+        if (!cfg || typeof cfg !== "object") return false;
+        const aud = cfg.audience ? String(cfg.audience).toLowerCase() : "all";
+        if (aud !== "all" && aud !== "") return true;
+        if (cfg.allowed_roles && String(cfg.allowed_roles).trim() !== "") return true;
+        return false;
+    }
+
+    function fetchVisitorContext() {
+        const fallback = { is_logged_in: false, user_roles: [] };
+        if (!ajaxUrl || typeof fetch !== "function") {
+            return Promise.resolve(fallback);
+        }
+        const sep = ajaxUrl.indexOf("?") === -1 ? "?" : "&";
+        const url = ajaxUrl + sep + "action=omnibanner_visitor_context";
+        return fetch(url, {
+            method: "GET",
+            credentials: "same-origin",
+            cache: "no-store"
+        })
+            .then(function (resp) {
+                return resp.ok ? resp.json() : null;
+            })
+            .then(function (json) {
+                if (!json || !json.success || !json.data) return fallback;
+                return {
+                    is_logged_in: Boolean(json.data.is_logged_in),
+                    user_roles: Array.isArray(json.data.user_roles) ? json.data.user_roles : []
+                };
+            })
+            .catch(function () {
+                return fallback;
+            });
+    }
+
+    function fetchBannersPayload(audience) {
         const params = new URLSearchParams({
             domain: domain,
             path: window.location.pathname || "/",
-            audience: isLoggedIn ? "logged_in" : "guest"
+            audience: audience
         });
         if (siteId > 0) {
             params.set("site_id", String(siteId));
         }
 
-        fetch(apiUrl + "/api/public/banners?" + params.toString(), { mode: "cors" })
+        return fetch(apiUrl + "/api/public/banners?" + params.toString(), { mode: "cors" })
             .then(function (resp) {
                 return resp.ok ? resp.json() : null;
-            })
+            });
+    }
+
+    function applyPayload(payload, ctx) {
+        if (!payload || !Array.isArray(payload.banners) || payload.banners.length === 0) {
+            return;
+        }
+        const isLoggedIn = Boolean(ctx && ctx.is_logged_in);
+        const userRoles = (ctx && Array.isArray(ctx.user_roles)) ? ctx.user_roles : [];
+        const siteConfig = Object.assign({}, localSiteConfig, payload.site_config || {});
+        if (siteConfig.enabled === false) {
+            return;
+        }
+
+        const path = window.location.pathname || "/";
+        if (siteConfig.include_paths && !matchGlobs(siteConfig.include_paths, path)) return;
+        if (siteConfig.exclude_paths && matchGlobs(siteConfig.exclude_paths, path)) return;
+
+        if (siteConfig.device === "mobile" && window.innerWidth >= 768) return;
+        if (siteConfig.device === "desktop" && window.innerWidth < 768) return;
+
+        if (siteConfig.allowed_roles && String(siteConfig.allowed_roles).trim() !== "") {
+            if (!isLoggedIn) return;
+            const allowedSet = new Set(
+                String(siteConfig.allowed_roles).split(",").map(function (r) { return r.trim().toLowerCase(); }).filter(Boolean)
+            );
+            const hasRole = userRoles.some(function (r) { return allowedSet.has(String(r).toLowerCase()); });
+            if (!hasRole) return;
+        }
+
+        if (siteConfig.custom_css && !document.getElementById("omnibanner-site-custom-css")) {
+            const styleEl = document.createElement("style");
+            styleEl.id = "omnibanner-site-custom-css";
+            styleEl.textContent = String(siteConfig.custom_css);
+            document.head.appendChild(styleEl);
+        }
+
+        const maxBanners = Number(siteConfig.max_banners || 3);
+        let shown = 0;
+        for (const b of payload.banners) {
+            if (shown >= maxBanners) break;
+            if (isDismissed(b.id)) continue;
+            renderBanner(b, siteConfig);
+            shown += 1;
+        }
+    }
+
+    function boot() {
+        if (ajaxUrl && (hasLoginSignal() || siteConfigNeedsContext(localSiteConfig))) {
+            fetchVisitorContext()
+                .then(function (ctx) {
+                    return fetchBannersPayload(ctx.is_logged_in ? "logged_in" : "guest").then(function (payload) {
+                        applyPayload(payload, ctx);
+                    });
+                })
+                .catch(function (err) {
+                    console.warn("OmniBanner notice fetch error:", err);
+                });
+            return;
+        }
+
+        fetchBannersPayload("guest")
             .then(function (payload) {
-                if (!payload || !Array.isArray(payload.banners) || payload.banners.length === 0) {
-                    return;
+                if (!payload) return;
+                if (ajaxUrl && (payload.audience_aware || siteConfigNeedsContext(payload.site_config))) {
+                    return fetchVisitorContext().then(function (ctx) {
+                        if (ctx.is_logged_in) {
+                            return fetchBannersPayload("logged_in").then(function (loggedInPayload) {
+                                applyPayload(loggedInPayload, ctx);
+                            });
+                        }
+                        applyPayload(payload, ctx);
+                    });
                 }
-                const siteConfig = Object.assign({}, localSiteConfig, payload.site_config || {});
-                if (siteConfig.enabled === false) {
-                    return;
-                }
-
-                const path = window.location.pathname || "/";
-                if (siteConfig.include_paths && !matchGlobs(siteConfig.include_paths, path)) return;
-                if (siteConfig.exclude_paths && matchGlobs(siteConfig.exclude_paths, path)) return;
-
-                if (siteConfig.device === "mobile" && window.innerWidth >= 768) return;
-                if (siteConfig.device === "desktop" && window.innerWidth < 768) return;
-
-                if (siteConfig.allowed_roles && String(siteConfig.allowed_roles).trim() !== "") {
-                    if (!isLoggedIn) return;
-                    const allowedSet = new Set(
-                        String(siteConfig.allowed_roles).split(",").map(function (r) { return r.trim().toLowerCase(); }).filter(Boolean)
-                    );
-                    const hasRole = userRoles.some(function (r) { return allowedSet.has(String(r).toLowerCase()); });
-                    if (!hasRole) return;
-                }
-
-                if (siteConfig.custom_css && !document.getElementById("omnibanner-site-custom-css")) {
-                    const styleEl = document.createElement("style");
-                    styleEl.id = "omnibanner-site-custom-css";
-                    styleEl.textContent = String(siteConfig.custom_css);
-                    document.head.appendChild(styleEl);
-                }
-
-                const maxBanners = Number(siteConfig.max_banners || 3);
-                let shown = 0;
-                for (const b of payload.banners) {
-                    if (shown >= maxBanners) break;
-                    if (isDismissed(b.id)) continue;
-                    renderBanner(b, siteConfig);
-                    shown += 1;
-                }
+                applyPayload(payload, { is_logged_in: false, user_roles: [] });
             })
             .catch(function (err) {
                 console.warn("OmniBanner notice fetch error:", err);

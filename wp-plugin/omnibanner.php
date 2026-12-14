@@ -21,6 +21,10 @@ define('OMNIBANNER_VERSION', '2.1.1');
 
 class OmniBannerPlugin {
 
+    const HEARTBEAT_CRON_HOOK = 'omnibanner_scheduled_heartbeat';
+    const HEARTBEAT_CRON_INTERVAL = 'omnibanner_six_hourly';
+    const LOGGED_IN_COOKIE = 'omnibanner_logged_in';
+
     public function __construct() {
         add_action('admin_menu', array($this, 'add_admin_menu'));
         add_action('admin_init', array($this, 'register_settings'));
@@ -28,8 +32,17 @@ class OmniBannerPlugin {
         add_action('admin_enqueue_scripts', array($this, 'enqueue_admin_assets'));
         add_filter('plugin_action_links_' . plugin_basename(__FILE__), array($this, 'add_plugin_action_links'));
 
+        add_filter('cron_schedules', array($this, 'register_cron_schedules'));
+        add_action('init', array($this, 'ensure_heartbeat_scheduled'));
+        add_action(self::HEARTBEAT_CRON_HOOK, array($this, 'run_scheduled_heartbeat'));
+
+        add_action('set_logged_in_cookie', array($this, 'set_logged_in_indicator_cookie'), 10, 4);
+        add_action('clear_auth_cookie', array($this, 'clear_logged_in_indicator_cookie'));
+
         add_action('wp_enqueue_scripts', array($this, 'enqueue_frontend_assets'));
 
+        add_action('wp_ajax_omnibanner_visitor_context', array($this, 'ajax_visitor_context'));
+        add_action('wp_ajax_nopriv_omnibanner_visitor_context', array($this, 'ajax_visitor_context'));
         add_action('wp_ajax_omnibanner_claim_onboarding', array($this, 'ajax_claim_onboarding'));
         add_action('wp_ajax_omnibanner_refresh_branding', array($this, 'ajax_refresh_branding'));
         add_action('wp_ajax_omnibanner_disconnect_site', array($this, 'ajax_disconnect_site'));
@@ -183,20 +196,64 @@ class OmniBannerPlugin {
         $domain = wp_parse_url(home_url(), PHP_URL_HOST);
         $site_id = absint(get_option('omnibanner_site_id', 0));
 
-        $is_logged_in = is_user_logged_in();
-        $user_roles = array();
-        if ($is_logged_in) {
-            $user = wp_get_current_user();
-            if ($user && !empty($user->roles)) {
-                $user_roles = array_values($user->roles);
-            }
-        }
-
         wp_localize_script('omnibanner-frontend-js', 'OmniBannerConf', array(
             'api_url' => esc_url_raw(untrailingslashit($api_url)),
             'domain' => sanitize_text_field($domain ? $domain : ''),
             'site_id' => $site_id,
             'site_config' => $site_config,
+            'ajax_url' => admin_url('admin-ajax.php'),
+        ));
+    }
+
+    private function write_logged_in_indicator_cookie($value, $expires) {
+        if (headers_sent()) {
+            return;
+        }
+        setcookie(
+            self::LOGGED_IN_COOKIE,
+            $value,
+            array(
+                'expires' => (int) $expires,
+                'path' => (defined('COOKIEPATH') && COOKIEPATH) ? COOKIEPATH : '/',
+                'domain' => defined('COOKIE_DOMAIN') ? COOKIE_DOMAIN : '',
+                'secure' => is_ssl(),
+                'httponly' => false,
+                'samesite' => 'Lax',
+            )
+        );
+    }
+
+    public function set_logged_in_indicator_cookie($logged_in_cookie, $expire, $expiration, $user_id) {
+        $this->write_logged_in_indicator_cookie('1', (int) $expire);
+    }
+
+    public function clear_logged_in_indicator_cookie() {
+        $year = defined('YEAR_IN_SECONDS') ? YEAR_IN_SECONDS : 31536000;
+        $this->write_logged_in_indicator_cookie('', time() - $year);
+    }
+
+    public function ajax_visitor_context() {
+        nocache_headers();
+        if (!headers_sent()) {
+            header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0, private');
+            header('Vary: Cookie');
+        }
+
+        $is_logged_in = is_user_logged_in();
+        $user_roles = array();
+        if ($is_logged_in) {
+            $user = wp_get_current_user();
+            if ($user && !empty($user->roles)) {
+                $user_roles = array_values(array_map('sanitize_key', (array) $user->roles));
+            }
+            if (empty($_COOKIE[self::LOGGED_IN_COOKIE])) {
+                $this->write_logged_in_indicator_cookie('1', 0);
+            }
+        } elseif (isset($_COOKIE[self::LOGGED_IN_COOKIE])) {
+            $this->clear_logged_in_indicator_cookie();
+        }
+
+        wp_send_json_success(array(
             'is_logged_in' => $is_logged_in,
             'user_roles' => $user_roles,
         ));
@@ -496,6 +553,8 @@ class OmniBannerPlugin {
         $branding = $this->apply_remote_branding($api_url, isset($body['branding']) ? $body['branding'] : array());
         delete_transient('omnibanner_update_manifest');
         delete_site_transient('update_plugins');
+        wp_clear_scheduled_hook(self::HEARTBEAT_CRON_HOOK);
+        wp_schedule_event(time() + 6 * HOUR_IN_SECONDS, self::HEARTBEAT_CRON_INTERVAL, self::HEARTBEAT_CRON_HOOK);
 
         wp_send_json_success(array(
             'api_url' => $api_url,
@@ -503,6 +562,91 @@ class OmniBannerPlugin {
             'branding' => $branding,
             'message' => __('Site successfully paired and synced with OmniBanner!', 'omnibanner'),
         ));
+    }
+
+    public static function activate() {
+        $api_url = untrailingslashit(esc_url_raw(get_option('omnibanner_api_url', '')));
+        $site_key = get_option('omnibanner_site_key', '');
+        if (!empty($api_url) && !empty($site_key) && !wp_next_scheduled(self::HEARTBEAT_CRON_HOOK)) {
+            wp_schedule_event(time() + 300, self::HEARTBEAT_CRON_INTERVAL, self::HEARTBEAT_CRON_HOOK);
+        }
+    }
+
+    public static function deactivate() {
+        wp_clear_scheduled_hook(self::HEARTBEAT_CRON_HOOK);
+    }
+
+    public function register_cron_schedules($schedules) {
+        if (!isset($schedules[self::HEARTBEAT_CRON_INTERVAL])) {
+            $schedules[self::HEARTBEAT_CRON_INTERVAL] = array(
+                'interval' => 6 * HOUR_IN_SECONDS,
+                'display' => __('Every 6 Hours (OmniBanner)', 'omnibanner'),
+            );
+        }
+        return $schedules;
+    }
+
+    public function ensure_heartbeat_scheduled() {
+        $api_url = $this->sanitize_api_url(get_option('omnibanner_api_url', ''));
+        $site_key = get_option('omnibanner_site_key', '');
+        if (!empty($api_url) && !empty($site_key)) {
+            if (!wp_next_scheduled(self::HEARTBEAT_CRON_HOOK)) {
+                wp_schedule_event(time() + 300, self::HEARTBEAT_CRON_INTERVAL, self::HEARTBEAT_CRON_HOOK);
+            }
+        } elseif (wp_next_scheduled(self::HEARTBEAT_CRON_HOOK)) {
+            wp_clear_scheduled_hook(self::HEARTBEAT_CRON_HOOK);
+        }
+    }
+
+    private function send_site_heartbeat($api_url = null, $site_key = null, $timeout = 8) {
+        if ($api_url === null) {
+            $api_url = $this->sanitize_api_url(get_option('omnibanner_api_url', ''));
+        } else {
+            $api_url = $this->sanitize_api_url($api_url);
+        }
+        if ($site_key === null) {
+            $site_key = get_option('omnibanner_site_key', '');
+        }
+        if (empty($api_url) || empty($site_key)) {
+            return null;
+        }
+
+        $args = $this->http_args($timeout, array(
+            'Content-Type' => 'application/json',
+            'X-OmniBanner-Site-Key' => $site_key,
+        ));
+        $args['body'] = wp_json_encode(array(
+            'domain' => wp_parse_url(home_url(), PHP_URL_HOST),
+            'site_url' => home_url(),
+            'site_name' => get_bloginfo('name'),
+            'wp_version' => get_bloginfo('version'),
+            'plugin_version' => OMNIBANNER_VERSION,
+        ));
+        $res = wp_remote_post($api_url . '/api/sites/heartbeat', $args);
+        if (is_wp_error($res) || wp_remote_retrieve_response_code($res) !== 200) {
+            return null;
+        }
+        $data = json_decode(wp_remote_retrieve_body($res), true);
+        if (!is_array($data)) {
+            return null;
+        }
+
+        update_option('omnibanner_reported_version', OMNIBANNER_VERSION);
+        if (isset($data['settings']) && is_array($data['settings'])) {
+            update_option('omnibanner_site_config', wp_json_encode($data['settings']));
+        }
+        $branding = array();
+        if (isset($data['branding']) && is_array($data['branding'])) {
+            $branding = $this->apply_remote_branding($api_url, $data['branding']);
+        }
+        return array(
+            'data' => $data,
+            'branding' => $branding,
+        );
+    }
+
+    public function run_scheduled_heartbeat() {
+        $this->send_site_heartbeat(null, null, 8);
     }
 
     public function ajax_refresh_branding() {
@@ -516,29 +660,12 @@ class OmniBannerPlugin {
             wp_send_json_error(array('message' => __('Empty API URL endpoint.', 'omnibanner')));
         }
 
+        $saved_api_url = $this->sanitize_api_url(get_option('omnibanner_api_url', ''));
         $site_key = get_option('omnibanner_site_key', '');
-        if (!empty($site_key)) {
-            $args = $this->http_args(10, array(
-                'Content-Type' => 'application/json',
-                'X-OmniBanner-Site-Key' => $site_key,
-            ));
-            $args['body'] = wp_json_encode(array(
-                'domain' => wp_parse_url(home_url(), PHP_URL_HOST),
-                'site_url' => home_url(),
-                'site_name' => get_bloginfo('name'),
-                'wp_version' => get_bloginfo('version'),
-                'plugin_version' => OMNIBANNER_VERSION,
-            ));
-            $res = wp_remote_post($api_url . '/api/sites/heartbeat', $args);
-            if (!is_wp_error($res) && wp_remote_retrieve_response_code($res) === 200) {
-                $data = json_decode(wp_remote_retrieve_body($res), true);
-                if (is_array($data)) {
-                    if (isset($data['settings']) && is_array($data['settings'])) {
-                        update_option('omnibanner_site_config', wp_json_encode($data['settings']));
-                    }
-                    $branding = $this->apply_remote_branding($api_url, isset($data['branding']) ? $data['branding'] : array());
-                    wp_send_json_success($branding);
-                }
+        if (!empty($site_key) && !empty($saved_api_url) && $api_url === $saved_api_url) {
+            $hb = $this->send_site_heartbeat($api_url, $site_key, 10);
+            if (is_array($hb)) {
+                wp_send_json_success($hb['branding']);
             }
         }
 
@@ -570,6 +697,7 @@ class OmniBannerPlugin {
         update_option('omnibanner_site_id', 0);
         update_option('omnibanner_site_key', '');
         update_option('omnibanner_site_config', '{}');
+        wp_clear_scheduled_hook(self::HEARTBEAT_CRON_HOOK);
         wp_send_json_success(array('message' => __('Disconnected from OmniBanner server.', 'omnibanner')));
     }
 
@@ -629,9 +757,15 @@ class OmniBannerPlugin {
         return $clean ? ($clean . '/api/public/plugin/download') : '';
     }
 
+    private function is_allowed_update_url($url) {
+        $allow_insecure = defined('OMNIBANNER_ALLOW_INSECURE_UPDATES') && OMNIBANNER_ALLOW_INSECURE_UPDATES;
+        $scheme = strtolower((string) wp_parse_url($url, PHP_URL_SCHEME));
+        return $scheme === 'https' || $allow_insecure;
+    }
+
     private function fetch_update_manifest($force = false) {
         $api_url = $this->sanitize_api_url(get_option('omnibanner_api_url', ''));
-        if (empty($api_url)) {
+        if (empty($api_url) || !$this->is_allowed_update_url($api_url)) {
             return null;
         }
         if (is_admin() && isset($_GET['force-check'])) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended
@@ -774,6 +908,9 @@ class OmniBannerPlugin {
         if (empty($expected_pkg) || $package !== $expected_pkg) {
             return $reply;
         }
+        if (!$this->is_allowed_update_url($expected_pkg)) {
+            return new WP_Error('omnibanner_insecure_update', __('Refusing plugin update over non-HTTPS transport. Define OMNIBANNER_ALLOW_INSECURE_UPDATES to override for local testing.', 'omnibanner'));
+        }
 
         $manifest = $this->fetch_update_manifest(true);
         if (!is_array($manifest) || empty($manifest['sha256'])) {
@@ -810,6 +947,29 @@ class OmniBannerPlugin {
             return new WP_Error('omnibanner_sha256_mismatch', __('Downloaded plugin package failed SHA-256 verification.', 'omnibanner'));
         }
 
+        if (defined('OMNIBANNER_UPDATE_PUBLIC_KEY') && OMNIBANNER_UPDATE_PUBLIC_KEY) {
+            $pub_raw = trim((string) OMNIBANNER_UPDATE_PUBLIC_KEY);
+            $pub_bin = preg_match('/^[a-f0-9]{64}$/i', $pub_raw) ? @hex2bin($pub_raw) : base64_decode($pub_raw, true);
+            $sig_raw = '';
+            if (!empty($manifest['ed25519_signature'])) {
+                $sig_raw = trim((string) $manifest['ed25519_signature']);
+            } elseif (!empty($manifest['signature'])) {
+                $sig_raw = trim((string) $manifest['signature']);
+            }
+            $sig_bin = preg_match('/^[a-f0-9]{128}$/i', $sig_raw) ? @hex2bin($sig_raw) : base64_decode($sig_raw, true);
+            $pkg_bytes = @file_get_contents($tmpfile);
+            if (
+                !function_exists('sodium_crypto_sign_verify_detached')
+                || !is_string($pub_bin) || strlen($pub_bin) !== SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES
+                || !is_string($sig_bin) || strlen($sig_bin) !== SODIUM_CRYPTO_SIGN_BYTES
+                || !is_string($pkg_bytes)
+                || !sodium_crypto_sign_verify_detached($sig_bin, $pkg_bytes, $pub_bin)
+            ) {
+                @unlink($tmpfile);
+                return new WP_Error('omnibanner_signature_error', __('Downloaded plugin package failed Ed25519 signature verification.', 'omnibanner'));
+            }
+        }
+
         return $tmpfile;
     }
 
@@ -841,30 +1001,7 @@ class OmniBannerPlugin {
             return;
         }
 
-        $args = $this->http_args(6, array(
-            'Content-Type' => 'application/json',
-            'X-OmniBanner-Site-Key' => $site_key,
-        ));
-        $args['body'] = wp_json_encode(array(
-            'domain' => wp_parse_url(home_url(), PHP_URL_HOST),
-            'site_url' => home_url(),
-            'site_name' => get_bloginfo('name'),
-            'wp_version' => get_bloginfo('version'),
-            'plugin_version' => OMNIBANNER_VERSION,
-        ));
-        $res = wp_remote_post($api_url . '/api/sites/heartbeat', $args);
-        if (!is_wp_error($res) && wp_remote_retrieve_response_code($res) === 200) {
-            update_option('omnibanner_reported_version', OMNIBANNER_VERSION);
-            $data = json_decode(wp_remote_retrieve_body($res), true);
-            if (is_array($data)) {
-                if (isset($data['settings']) && is_array($data['settings'])) {
-                    update_option('omnibanner_site_config', wp_json_encode($data['settings']));
-                }
-                if (isset($data['branding']) && is_array($data['branding'])) {
-                    $this->apply_remote_branding($api_url, $data['branding']);
-                }
-            }
-        }
+        $this->send_site_heartbeat($api_url, $site_key, 6);
     }
 
     public function ajax_check_updates() {
@@ -899,5 +1036,8 @@ class OmniBannerPlugin {
         ));
     }
 }
+
+register_activation_hook(__FILE__, array('OmniBannerPlugin', 'activate'));
+register_deactivation_hook(__FILE__, array('OmniBannerPlugin', 'deactivate'));
 
 new OmniBannerPlugin();
