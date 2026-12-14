@@ -94,22 +94,23 @@
     function sendEvent(bannerId, eventType) {
         const url = `${apiUrl}/api/public/banner/${encodeURIComponent(bannerId)}/event`;
         const payload = JSON.stringify({ event: eventType, domain: domain, site_id: siteId ? Number(siteId) : null });
+        try {
+            if (navigator.sendBeacon && typeof Blob === "function") {
+                if (navigator.sendBeacon(url, new Blob([payload], { type: "text/plain" }))) {
+                    return;
+                }
+            }
+        } catch (e) {}
         if (typeof fetch === "function") {
             fetch(url, {
                 method: "POST",
-                headers: { "Content-Type": "application/json" },
+                headers: { "Content-Type": "text/plain" },
                 body: payload,
                 mode: "cors",
                 credentials: "omit",
                 keepalive: true
             }).catch(function () {});
-            return;
         }
-        try {
-            if (navigator.sendBeacon) {
-                navigator.sendBeacon(url, payload);
-            }
-        } catch (e) {}
     }
 
     function formatRemaining(endIso) {

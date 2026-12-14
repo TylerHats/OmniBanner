@@ -6,6 +6,7 @@
     <title>{% block title %}{{ app_name }}{% endblock %}</title>
     <link rel="icon" href="{{ favicon_url or app_icon_url }}" type="image/png">
     <link rel="stylesheet" href="/static/css/dashboard.css">
+    {% if custom_css %}<link rel="stylesheet" href="/api/brand/custom.css">{% endif %}
     {% block extra_css %}{% endblock %}
     <style>
         :root {
@@ -14,7 +15,6 @@
             --primary-hover: color-mix(in srgb, var(--primary) 85%, black);
             --primary-glow: color-mix(in srgb, var(--primary) 18%, transparent);
         }
-        {% if custom_css %}{{ custom_css | safe }}{% endif %}
     </style>
     <script>
         (function () {

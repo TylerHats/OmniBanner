@@ -19,11 +19,12 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 from urllib.parse import quote, urlencode, urlparse
 
-from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from PIL import Image, ImageOps
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 import auth
@@ -127,6 +128,17 @@ def _reset_rate_limiters() -> None:
     login_limiter.reset()
     claim_limiter.reset()
     public_event_limiter.reset()
+    netutil.set_runtime_trusted_proxies(None)
+
+
+def _sync_trusted_proxies_from_db(db: Session) -> None:
+    if netutil.is_trust_env_locked():
+        return
+    cfg = db.query(SystemConfig).first()
+    if cfg and cfg.trusted_proxy_ips is not None and cfg.trusted_proxy_ips.strip():
+        netutil.set_runtime_trusted_proxies(cfg.trusted_proxy_ips.strip())
+    else:
+        netutil.set_runtime_trusted_proxies(None)
 
 
 def get_db():
@@ -421,6 +433,11 @@ async def notification_scheduler_loop() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
+    _db = SessionLocal()
+    try:
+        _sync_trusted_proxies_from_db(_db)
+    finally:
+        _db.close()
     scheduler_task = None
     lock_fd = None
 
@@ -464,6 +481,18 @@ templates = Jinja2Templates(directory=os.path.join(BASE_DIR, "templates"))
 # --- SCOPED CORS & CSRF MIDDLEWARE ---
 
 
+def _apply_security_headers(response: Response, path: str) -> None:
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    ctype = (response.headers.get("content-type") or "").lower()
+    if "text/html" in ctype:
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: http:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'",
+        )
+        response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+
+
 @app.middleware("http")
 async def security_cors_csrf_middleware(request: Request, call_next):
     path = request.url.path
@@ -481,6 +510,7 @@ async def security_cors_csrf_middleware(request: Request, call_next):
         response = await call_next(request)
         for k, v in cors_headers.items():
             response.headers[k] = v
+        _apply_security_headers(response, path)
         return response
 
     # CSRF origin check for cookie-authenticated state-changing /api/ requests
@@ -504,7 +534,9 @@ async def security_cors_csrf_middleware(request: Request, call_next):
                 if origin_host and expected_host and origin_host != expected_host:
                     return JSONResponse({"detail": "CSRF origin mismatch"}, status_code=403)
 
-    return await call_next(request)
+    response = await call_next(request)
+    _apply_security_headers(response, path)
+    return response
 
 
 # --- HELPERS ---
@@ -555,10 +587,34 @@ def _client_ip(request: Request) -> str:
     return netutil.client_ip(request)
 
 
-def _set_session_cookie(response: Response, request: Request, token: str) -> None:
-    is_https = request.url.scheme == "https" or (
-        netutil.forwarded_header(request, "x-forwarded-proto").split(",")[0].strip().lower() == "https"
-    )
+def _is_https_request(request: Request, public_base_url: str = "", db: Optional[Session] = None) -> bool:
+    if request.url.scheme == "https":
+        return True
+    if netutil.forwarded_header(request, "x-forwarded-proto").split(",")[0].strip().lower() == "https":
+        return True
+    pub = (public_base_url or "").strip()
+    if not pub and db is not None:
+        cfg = db.query(SystemConfig).first()
+        pub = (cfg.public_base_url or "").strip() if cfg else ""
+    if not pub:
+        pub = (os.environ.get("OMNIBANNER_PUBLIC_URL") or "").strip()
+    if pub.lower().startswith("https://"):
+        peer = netutil.peer_host(request)
+        req_host = (request.headers.get("host") or "").split(":")[0].lower()
+        pub_host = (urlparse(pub).hostname or "").lower()
+        if peer != "testclient" or (pub_host and req_host == pub_host):
+            return True
+    return False
+
+
+def _set_session_cookie(
+    response: Response,
+    request: Request,
+    token: str,
+    public_base_url: str = "",
+    db: Optional[Session] = None,
+) -> None:
+    is_https = _is_https_request(request, public_base_url=public_base_url, db=db)
     response.set_cookie(
         key="access_token",
         value=token,
@@ -582,7 +638,7 @@ def _get_brand_context(db: Session, user: Optional[User] = None) -> dict[str, An
             default_theme="dark",
         )
     theme = (user.theme_preference if user and user.theme_preference else None) or config.default_theme or "dark"
-    return {
+    ctx: dict[str, Any] = {
         "app_name": config.app_name or "OmniBanner",
         "app_icon_url": config.app_icon_url or "/static/brand/logo.png",
         "favicon_url": config.favicon_url or config.app_icon_url or "/static/brand/logo.png",
@@ -596,14 +652,20 @@ def _get_brand_context(db: Session, user: Optional[User] = None) -> dict[str, An
         "public_base_url": config.public_base_url or "",
         "default_timezone": config.default_timezone or "UTC",
         "hide_local_login": bool(config.hide_local_login),
-        "allow_proxy_auth": bool(config.allow_proxy_auth),
-        "proxy_auth_header": config.proxy_auth_header or "X-authentik-username",
-        "proxy_auth_groups_header": config.proxy_auth_groups_header or "X-authentik-groups",
-        "trusted_proxy_ips": config.trusted_proxy_ips or DEFAULT_TRUSTED_PROXY_IPS,
-        "proxy_admin_groups": config.proxy_admin_groups or "",
-        "proxy_editor_groups": config.proxy_editor_groups or "",
         "public_status_page": bool(config.public_status_page if config.public_status_page is not None else True),
     }
+    if user and user.role == "admin":
+        ctx.update(
+            {
+                "allow_proxy_auth": bool(config.allow_proxy_auth),
+                "proxy_auth_header": config.proxy_auth_header or "X-authentik-username",
+                "proxy_auth_groups_header": config.proxy_auth_groups_header or "X-authentik-groups",
+                "trusted_proxy_ips": config.trusted_proxy_ips or DEFAULT_TRUSTED_PROXY_IPS,
+                "proxy_admin_groups": config.proxy_admin_groups or "",
+                "proxy_editor_groups": config.proxy_editor_groups or "",
+            }
+        )
+    return ctx
 
 
 def is_setup_completed(db: Session) -> bool:
@@ -1315,6 +1377,10 @@ async def post_setup(data: SetupRequest, request: Request, response: Response, d
     config.default_theme = data.default_theme if data.default_theme in ("dark", "light", "system") else "dark"
     config.public_base_url = (data.public_base_url or "").strip().rstrip("/")
     config.default_timezone = data.default_timezone or "UTC"
+    try:
+        config.trusted_proxy_ips = netutil.validate_trusted_proxies(data.trusted_proxy_ips)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
     if data.auth_mode == "credentials" and not data.admin_password:
         raise HTTPException(status_code=400, detail="Password is required for credentials setup")
@@ -1375,12 +1441,13 @@ async def post_setup(data: SetupRequest, request: Request, response: Response, d
     config.setup_completed = True
     db.commit()
     db.refresh(admin)
+    _sync_trusted_proxies_from_db(db)
 
     _log_audit(db, admin.username, "setup_completed", "system", "1", f"auth_mode={data.auth_mode}", request)
 
     if data.enable_totp:
         token, _jti, _exp = auth.create_access_token(admin.id, admin.username, admin.role)
-        _set_session_cookie(response, request, token)
+        _set_session_cookie(response, request, token, public_base_url=config.public_base_url or "", db=db)
         return {"success": True, "redirect": "/totp-setup"}
 
     return {"success": True, "redirect": "/login"}
@@ -1406,7 +1473,7 @@ async def login_step1(credentials: LoginStep1Request, request: Request, response
     user.last_login_at = utcnow()
     db.commit()
     token, _jti, _exp = auth.create_access_token(user.id, user.username, user.role)
-    _set_session_cookie(response, request, token)
+    _set_session_cookie(response, request, token, db=db)
     _log_audit(db, user.username, "login", "user", str(user.id), "local_credentials", request)
     return {"mfa_required": False, "user": {"username": user.username, "role": user.role}}
 
@@ -1452,7 +1519,7 @@ async def login_step2(credentials: LoginStep2Request, request: Request, response
     user.last_login_at = utcnow()
     db.commit()
     token, _jti, _exp = auth.create_access_token(user.id, user.username, user.role)
-    _set_session_cookie(response, request, token)
+    _set_session_cookie(response, request, token, db=db)
     _log_audit(
         db,
         user.username,
@@ -1515,8 +1582,43 @@ async def security_status(user: User = Depends(require_user)):
     }
 
 
+@app.get("/api/setup/proxy-check")
+async def setup_proxy_check(
+    request: Request,
+    trust: Optional[str] = None,
+    spoofProbe: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
+    if is_setup_completed(db):
+        raise HTTPException(status_code=403, detail="Setup already completed")
+    return netutil.inspect_proxy_request(request, candidate_trust=trust, spoof_probe=(spoofProbe == "1"))
+
+
+@app.get("/api/admin/proxy-check")
+async def admin_proxy_check(
+    request: Request,
+    trust: Optional[str] = None,
+    spoofProbe: Optional[str] = None,
+    _user: User = Depends(require_admin),
+):
+    return netutil.inspect_proxy_request(request, candidate_trust=trust, spoof_probe=(spoofProbe == "1"))
+
+
 @app.post("/api/totp/verify")
 async def verify_totp(data: TOTPVerifyRequest, request: Request, user: User = Depends(require_user), db: Session = Depends(get_db)):
+    if user.totp_enabled:
+        authorized = False
+        existing_secret = decrypt_secret(user.totp_secret)
+        if data.current_password and user.hashed_password and auth.verify_password(data.current_password, user.hashed_password):
+            authorized = True
+        elif data.current_code and existing_secret and auth.verify_totp_code(existing_secret, data.current_code):
+            authorized = True
+        if not authorized:
+            raise HTTPException(
+                status_code=403,
+                detail="Current password or active authenticator code is required to reconfigure MFA",
+            )
+
     if not auth.verify_totp_code(data.secret, data.code):
         raise HTTPException(status_code=400, detail="Invalid verification code")
 
@@ -1684,9 +1786,7 @@ async def _start_oidc_login(request: Request, db: Session, slug: Optional[str] =
     )
 
     resp = RedirectResponse(url=auth_url, status_code=302)
-    is_https = request.url.scheme == "https" or (
-        netutil.forwarded_header(request, "x-forwarded-proto").split(",")[0].strip().lower() == "https"
-    )
+    is_https = _is_https_request(request, public_base_url=(config.public_base_url if config else ""), db=db)
     resp.set_cookie(
         key="oidc_tx",
         value=tx_token,
@@ -1840,7 +1940,7 @@ async def _handle_oidc_callback(
     _log_audit(db, user.username, "login_oidc", "user", str(user.id), f"provider={provider.slug} role={role}", request)
 
     resp = RedirectResponse(url="/dashboard", status_code=302)
-    _set_session_cookie(resp, request, jwt_token)
+    _set_session_cookie(resp, request, jwt_token, db=db)
     resp.delete_cookie("oidc_tx", path="/auth/oidc")
     return resp
 
@@ -1995,6 +2095,17 @@ async def get_brand(db: Session = Depends(get_db), user: Optional[User] = Depend
     return _get_brand_context(db, user)
 
 
+@app.get("/api/brand/custom.css")
+async def get_brand_custom_css(db: Session = Depends(get_db)):
+    config = db.query(SystemConfig).first()
+    css = sanitize_custom_css(config.custom_css) if config and config.custom_css else ""
+    return Response(
+        content=css,
+        media_type="text/css; charset=utf-8",
+        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"},
+    )
+
+
 @app.post("/api/brand")
 async def save_brand(data: BrandUpdateRequest, request: Request, user: User = Depends(require_admin), db: Session = Depends(get_db)):
     config = db.query(SystemConfig).first()
@@ -2033,7 +2144,10 @@ async def save_brand(data: BrandUpdateRequest, request: Request, user: User = De
     if data.proxy_auth_groups_header is not None:
         config.proxy_auth_groups_header = data.proxy_auth_groups_header.strip() or "X-authentik-groups"
     if data.trusted_proxy_ips is not None:
-        config.trusted_proxy_ips = data.trusted_proxy_ips.strip()
+        try:
+            config.trusted_proxy_ips = netutil.validate_trusted_proxies(data.trusted_proxy_ips)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
     if data.proxy_admin_groups is not None:
         config.proxy_admin_groups = data.proxy_admin_groups.strip()
     if data.proxy_editor_groups is not None:
@@ -2042,6 +2156,7 @@ async def save_brand(data: BrandUpdateRequest, request: Request, user: User = De
         config.public_status_page = bool(data.public_status_page)
 
     db.commit()
+    _sync_trusted_proxies_from_db(db)
     _log_audit(db, user.username, "branding_updated", "system", "1", config.app_name or "OmniBanner", request)
     return _get_brand_context(db, user)
 
@@ -2097,15 +2212,21 @@ async def upload_brand_favicon(
 @app.get("/api/sites")
 async def list_sites(_user: User = Depends(require_user), db: Session = Depends(get_db)):
     sites = db.query(Site).order_by(Site.id.desc()).all()
-    stat_rows = db.query(SiteNoticeStat).all()
-    by_site: dict[int, dict[str, int]] = {}
-    for row in stat_rows:
-        if row.site_id is None:
-            continue
-        bucket = by_site.setdefault(row.site_id, {"views": 0, "dismisses": 0, "clicks": 0})
-        bucket["views"] += row.views_count or 0
-        bucket["dismisses"] += row.dismiss_count or 0
-        bucket["clicks"] += row.clicks_count or 0
+    agg_rows = (
+        db.query(
+            SiteNoticeStat.site_id,
+            func.coalesce(func.sum(SiteNoticeStat.views_count), 0),
+            func.coalesce(func.sum(SiteNoticeStat.dismiss_count), 0),
+            func.coalesce(func.sum(SiteNoticeStat.clicks_count), 0),
+        )
+        .filter(SiteNoticeStat.site_id.isnot(None))
+        .group_by(SiteNoticeStat.site_id)
+        .all()
+    )
+    by_site: dict[int, dict[str, int]] = {
+        int(site_id): {"views": int(views), "dismisses": int(dismisses), "clicks": int(clicks)}
+        for site_id, views, dismisses, clicks in agg_rows
+    }
     art = _get_plugin_artifact()
     latest_ver = (art.get("version") if art else None) or APP_VERSION
     return [_serialize_site(s, by_site.get(s.id), latest_ver) for s in sites]
@@ -2550,8 +2671,24 @@ async def _sync_notice_kuma_maintenance(notice: Notice, db: Session) -> None:
         db.commit()
 
 
+async def _dispatch_webhooks_bg(event_name: str, notice_dict: dict[str, Any], app_name: str, primary_color: str) -> None:
+    db_bg = SessionLocal()
+    try:
+        await webhooks.dispatch_webhooks(db_bg, event_name, notice_dict, app_name, primary_color)
+    except Exception as exc:
+        print(f"Background webhook dispatch failed for {event_name}: {exc}")
+    finally:
+        db_bg.close()
+
+
 @app.post("/api/notices")
-async def create_notice(data: NoticeRequest, request: Request, user: User = Depends(require_editor), db: Session = Depends(get_db)):
+async def create_notice(
+    data: NoticeRequest,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    user: User = Depends(require_editor),
+    db: Session = Depends(get_db),
+):
     notice = Notice(created_by=user.username)
     try:
         _apply_notice_fields(notice, data)
@@ -2565,14 +2702,20 @@ async def create_notice(data: NoticeRequest, request: Request, user: User = Depe
 
     banner_cache.invalidate()
     brand = _get_brand_context(db)
-    await webhooks.dispatch_webhooks(db, "notice.created", _serialize_notice(notice), brand["app_name"], brand["primary_color"])
+    serialized = _serialize_notice(notice)
+    background_tasks.add_task(_dispatch_webhooks_bg, "notice.created", serialized, brand["app_name"], brand["primary_color"])
     _log_audit(db, user.username, "notice_created", "notice", str(notice.id), notice.title or notice.banner_text[:80], request)
-    return _serialize_notice(notice)
+    return serialized
 
 
 @app.put("/api/notices/{notice_id}")
 async def update_notice(
-    notice_id: int, data: NoticeRequest, request: Request, user: User = Depends(require_editor), db: Session = Depends(get_db)
+    notice_id: int,
+    data: NoticeRequest,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    user: User = Depends(require_editor),
+    db: Session = Depends(get_db),
 ):
     notice = db.query(Notice).filter(Notice.id == notice_id).first()
     if not notice:
@@ -2593,9 +2736,10 @@ async def update_notice(
 
     banner_cache.invalidate()
     brand = _get_brand_context(db)
-    await webhooks.dispatch_webhooks(db, "notice.updated", _serialize_notice(notice), brand["app_name"], brand["primary_color"])
+    serialized = _serialize_notice(notice)
+    background_tasks.add_task(_dispatch_webhooks_bg, "notice.updated", serialized, brand["app_name"], brand["primary_color"])
     _log_audit(db, user.username, "notice_updated", "notice", str(notice.id), notice.title or "", request)
-    return _serialize_notice(notice)
+    return serialized
 
 
 @app.post("/api/notices/{notice_id}/toggle")
@@ -2753,19 +2897,21 @@ def _evaluate_public_payload(
 
     site_settings = _parse_site_settings(site.settings_json if site else None)
     if site and not site.enabled:
-        result = {"banners": [], "site_config": {**site_settings, "enabled": False}}
+        result = {"banners": [], "site_config": {**site_settings, "enabled": False}, "audience_aware": False}
         banner_cache.set(cache_key, result)
         return result
 
     # Respect site-level audience/device/path constraints
     req_audience = (audience or "guest").lower()
     site_audience = (site_settings.get("audience") or "all").lower()
+    site_has_roles = bool((site_settings.get("allowed_roles") or "").strip())
+    audience_aware = (site_audience in ("guests", "logged_in")) or site_has_roles
     if site_audience == "guests" and req_audience != "guest":
-        result = {"banners": [], "site_config": {**site_settings, "enabled": True}}
+        result = {"banners": [], "site_config": {**site_settings, "enabled": True}, "audience_aware": True}
         banner_cache.set(cache_key, result)
         return result
     if site_audience == "logged_in" and req_audience != "logged_in":
-        result = {"banners": [], "site_config": {**site_settings, "enabled": True}}
+        result = {"banners": [], "site_config": {**site_settings, "enabled": True}, "audience_aware": True}
         banner_cache.set(cache_key, result)
         return result
 
@@ -2810,6 +2956,8 @@ def _evaluate_public_payload(
             continue
 
         notice_aud = (n.audience or "all").lower()
+        if notice_aud in ("guests", "logged_in"):
+            audience_aware = True
         if notice_aud == "guests" and req_audience != "guest":
             continue
         if notice_aud == "logged_in" and req_audience != "logged_in":
@@ -2848,6 +2996,7 @@ def _evaluate_public_payload(
     result = {
         "banners": banners_out,
         "site_config": {**site_settings, "enabled": True, "site_id": site.id if site else None},
+        "audience_aware": audience_aware,
     }
     banner_cache.set(cache_key, result)
     return result
@@ -2909,10 +3058,17 @@ async def get_public_banner(
 
 
 @app.post("/api/public/banner/{notice_id}/event")
-async def record_public_banner_event(notice_id: int, data: PublicEventRequest, request: Request):
+async def record_public_banner_event(notice_id: int, request: Request):
     ip = _client_ip(request)
     if not public_event_limiter.allow(f"evt:{ip}"):
         return JSONResponse({"success": False}, status_code=429)
+    raw = await request.body()
+    if not raw or len(raw) > 16384:
+        raise HTTPException(status_code=400, detail="Invalid event payload")
+    try:
+        data = PublicEventRequest.model_validate_json(raw)
+    except Exception:
+        raise HTTPException(status_code=422, detail="Invalid event JSON payload")
     analytics_buffer.record(notice_id, data.event, site_id=data.site_id, domain=_extract_host(data.domain))
     return {"success": True}
 

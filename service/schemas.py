@@ -20,6 +20,7 @@ class SetupRequest(FlexibleModel):
     default_theme: str = "dark"
     public_base_url: str = ""
     default_timezone: str = "UTC"
+    trusted_proxy_ips: str = "127.0.0.1,::1"
     auth_mode: str = "credentials"
     admin_username: str = "admin"
     admin_password: str = ""
@@ -60,6 +61,8 @@ class LoginStep2Request(FlexibleModel):
 class TOTPVerifyRequest(FlexibleModel):
     secret: str
     code: str
+    current_password: str = ""
+    current_code: str = ""
 
 
 class TOTPDisableRequest(FlexibleModel):

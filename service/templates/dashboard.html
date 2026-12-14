@@ -777,8 +777,14 @@
                             </div>
                         </div>
                         <div class="form-group">
-                            <label for="policy-trusted-proxies">Trusted Proxy IPs / CIDRs</label>
-                            <input type="text" id="policy-trusted-proxies" class="form-control" value="127.0.0.1,::1">
+                            <label for="policy-trusted-proxies">Trusted Proxy IPs / CIDRs / Presets</label>
+                            <input type="text" id="policy-trusted-proxies" class="form-control" value="127.0.0.1,::1" placeholder="127.0.0.1,::1 or uniquelocal">
+                            <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:6px;">
+                                <button type="button" class="btn btn-secondary btn-sm" onclick="document.getElementById('policy-trusted-proxies').value='127.0.0.1,::1'">Loopback</button>
+                                <button type="button" class="btn btn-secondary btn-sm" onclick="document.getElementById('policy-trusted-proxies').value='uniquelocal'">Private / Docker (uniquelocal)</button>
+                                <button type="button" class="btn btn-secondary btn-sm" onclick="runAdminProxyCheck()">⚡ Test Proxy Setup</button>
+                            </div>
+                            <div id="admin-proxy-check-results" class="text-muted" style="font-size:0.76rem; margin-top:6px;"></div>
                         </div>
                         <div class="grid-2">
                             <div class="form-group">

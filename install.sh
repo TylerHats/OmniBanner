@@ -45,11 +45,13 @@ FILES=(
     "service/templates/pair_info.html"
     "service/templates/unsubscribe.html"
     "service/templates/status.html"
+    "service/netutil.py"
+    "omnibanner.zip"
 )
 
 for file in "${FILES[@]}"; do
     echo -e "Downloading ${file}..."
-    curl -sSL "${REPO_RAW_URL}/${file}" -o "${file}" || {
+    curl -fsSL "${REPO_RAW_URL}/${file}" -o "${file}" || {
         echo -e "${RED}Warning: Failed to fetch ${file} from repository.${NC}"
     }
 done

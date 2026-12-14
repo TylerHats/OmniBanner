@@ -34,6 +34,8 @@ def utcnow() -> datetime:
 def _resolve_database_url() -> str:
     env_url = os.environ.get("OMNIBANNER_DATABASE_URL", "").strip()
     if env_url:
+        if env_url.startswith("postgres://"):
+            return "postgresql+psycopg://" + env_url[len("postgres://"):]
         return env_url
 
     explicit_path = os.environ.get("OMNIBANNER_DB_PATH", "").strip()
@@ -56,6 +58,8 @@ _IS_SQLITE = DATABASE_URL.startswith("sqlite")
 engine_kwargs: dict[str, Any] = {}
 if _IS_SQLITE:
     engine_kwargs["connect_args"] = {"check_same_thread": False, "timeout": 15}
+else:
+    engine_kwargs["pool_pre_ping"] = True
 
 engine = create_engine(DATABASE_URL, **engine_kwargs)
 
@@ -477,25 +481,33 @@ _DEFAULT_TEMPLATES = [
 ]
 
 
-def _column_sql_type(col: Column) -> str:
+def _column_sql_type(col: Column, dialect: Any = None) -> str:
+    """Return dialect-appropriate SQL column type for incremental migrations."""
+    if dialect is not None and hasattr(dialect, "type_compiler"):
+        return col.type.compile(dialect=dialect)
+    dialect_name = (getattr(dialect, "name", None) or (str(dialect) if dialect else "")).lower()
     col_type = col.type.__class__.__name__.lower()
     if col_type in ("integer", "biginteger", "smallinteger"):
         return "INTEGER"
     if col_type == "boolean":
         return "BOOLEAN"
     if col_type == "datetime":
-        return "DATETIME"
+        return "DATETIME" if dialect_name.startswith("sqlite") else "TIMESTAMP"
     return "TEXT"
 
 
-def _column_default_sql(col: Column) -> str:
+def _column_default_sql(col: Column, dialect: Any = None) -> str:
+    """Return dialect-appropriate DEFAULT clause for incremental ALTER TABLE statements."""
     if col.default is None:
         return ""
     arg = getattr(col.default, "arg", None)
     if callable(arg):
         return ""
     if isinstance(arg, bool):
-        return f" DEFAULT {1 if arg else 0}"
+        dialect_name = (getattr(dialect, "name", None) or (str(dialect) if dialect else "")).lower()
+        if dialect_name.startswith("sqlite"):
+            return f" DEFAULT {1 if arg else 0}"
+        return f" DEFAULT {'TRUE' if arg else 'FALSE'}"
     if isinstance(arg, (int, float)):
         return f" DEFAULT {arg}"
     if isinstance(arg, str):
@@ -508,16 +520,18 @@ def run_schema_migrations(target_engine=engine) -> None:
     """Safely add missing columns and migrate legacy data on existing databases."""
     inspector = inspect(target_engine)
     existing_tables = set(inspector.get_table_names())
+    engine_dialect = getattr(target_engine, "dialect", None)
 
     with target_engine.begin() as conn:
+        conn_dialect = getattr(conn, "dialect", engine_dialect)
         for table_name, table in Base.metadata.tables.items():
             if table_name not in existing_tables:
                 continue
             existing_cols = {c["name"] for c in inspector.get_columns(table_name)}
             for col in table.columns:
                 if col.name not in existing_cols:
-                    sql_type = _column_sql_type(col)
-                    default_sql = _column_default_sql(col)
+                    sql_type = _column_sql_type(col, dialect=conn_dialect)
+                    default_sql = _column_default_sql(col, dialect=conn_dialect)
                     conn.execute(
                         text(f'ALTER TABLE "{table_name}" ADD COLUMN "{col.name}" {sql_type}{default_sql}')
                     )
@@ -526,8 +540,8 @@ def run_schema_migrations(target_engine=engine) -> None:
             if table_name == "notices" and "text" in existing_cols:
                 conn.execute(
                     text(
-                        "UPDATE notices SET banner_text = text "
-                        "WHERE (banner_text IS NULL OR banner_text = '') AND text IS NOT NULL"
+                        'UPDATE "notices" SET "banner_text" = "text" '
+                        'WHERE ("banner_text" IS NULL OR "banner_text" = \'\') AND "text" IS NOT NULL'
                     )
                 )
 

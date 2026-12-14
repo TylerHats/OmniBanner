@@ -51,6 +51,35 @@
                 <input type="url" id="setup-public-url" name="public_base_url" class="form-control" placeholder="https://banners.example.com">
             </div>
 
+            <div class="form-group" style="border: 1px solid var(--border); border-radius: 10px; padding: 14px; background: rgba(255,255,255,0.02); margin-bottom: 1rem;">
+                <label style="display:block; margin-bottom: 6px; font-weight: 600;">Reverse Proxy &amp; Forwarded Headers</label>
+                <p class="text-muted" style="font-size: 0.78rem; margin-bottom: 10px;">
+                    Only accept <code>X-Forwarded-*</code> headers and HTTPS cookies from reverse proxies you trust.
+                </p>
+                <div style="display:flex; gap:14px; flex-wrap:wrap; margin-bottom: 10px;">
+                    <label style="display:flex; align-items:center; gap:6px; cursor:pointer; font-size:0.86rem;">
+                        <input type="radio" name="_proxy_mode" value="direct" checked onchange="setSetupProxyMode('direct')">
+                        Direct access (no reverse proxy)
+                    </label>
+                    <label style="display:flex; align-items:center; gap:6px; cursor:pointer; font-size:0.86rem;">
+                        <input type="radio" name="_proxy_mode" value="proxy" onchange="setSetupProxyMode('proxy')">
+                        Behind Reverse Proxy (Nginx / Caddy / Traefik / Cloudflare)
+                    </label>
+                </div>
+                <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom: 8px;">
+                    <button type="button" class="btn btn-secondary btn-sm" onclick="applySetupProxyPreset('127.0.0.1,::1')">Loopback only</button>
+                    <button type="button" class="btn btn-secondary btn-sm" onclick="applySetupProxyPreset('uniquelocal')">Private / Docker (uniquelocal)</button>
+                    <button type="button" class="btn btn-secondary btn-sm" onclick="useDetectedSetupSubnet()">Use Detected Proxy Subnet</button>
+                </div>
+                <label for="setup-trusted-proxies" style="font-size: 0.78rem;">Trusted Proxy IPs / CIDRs / Presets</label>
+                <input type="text" id="setup-trusted-proxies" name="trusted_proxy_ips" class="form-control" value="127.0.0.1,::1" placeholder="127.0.0.1,::1 or uniquelocal or 172.18.0.0/16">
+                <div style="display:flex; align-items:center; gap:10px; margin-top:10px;">
+                    <button type="button" class="btn btn-secondary btn-sm" onclick="runSetupProxyCheck()">⚡ Test Proxy Setup</button>
+                    <span id="setup-proxy-status" class="text-muted" style="font-size:0.78rem;"></span>
+                </div>
+                <div id="setup-proxy-results" style="margin-top:8px; font-size:0.78rem;"></div>
+            </div>
+
             <div class="form-group">
                 <label for="setup-app-icon-url">App Logo URL (or path)</label>
                 <input type="text" id="setup-app-icon-url" name="app_icon_url" class="form-control" value="/static/brand/logo.png" required>
@@ -289,7 +318,7 @@ async function submitSetupForm() {
         kuma_verify_tls: document.getElementById("kuma-verify-tls").checked
     };
     formData.forEach((value, key) => {
-        if (key === "enable_totp" || key === "oidc_verify_tls" || key === "kuma_verify_tls") return;
+        if (key === "enable_totp" || key === "oidc_verify_tls" || key === "kuma_verify_tls" || key.startsWith("_")) return;
         payload[key] = key === "smtp_port" ? parseInt(value || "587", 10) : value;
     });
 
@@ -318,6 +347,76 @@ async function submitSetupForm() {
         }
     } catch (e) {
         showToast("Error sending setup configuration", "error");
+    }
+}
+
+let _lastSetupSuggestedSubnet = "";
+
+function setSetupProxyMode(mode) {
+    const input = document.getElementById("setup-trusted-proxies");
+    if (!input) return;
+    if (mode === "direct") {
+        input.value = "127.0.0.1,::1";
+    } else if (input.value.trim() === "127.0.0.1,::1" || !input.value.trim()) {
+        input.value = _lastSetupSuggestedSubnet || "uniquelocal";
+    }
+}
+
+function applySetupProxyPreset(val) {
+    const input = document.getElementById("setup-trusted-proxies");
+    if (input) input.value = val;
+    const proxyRadio = document.querySelector('input[name="_proxy_mode"][value="' + (val === "127.0.0.1,::1" ? "direct" : "proxy") + '"]');
+    if (proxyRadio) proxyRadio.checked = true;
+}
+
+async function useDetectedSetupSubnet() {
+    try {
+        const res = await fetch("/api/setup/proxy-check");
+        const data = await res.json();
+        if (res.ok && data.suggestedSubnet) {
+            _lastSetupSuggestedSubnet = data.suggestedSubnet;
+            applySetupProxyPreset(data.suggestedSubnet);
+            showToast(`Applied suggested subnet: ${data.suggestedSubnet}`, "success");
+        }
+    } catch (e) {
+        showToast("Could not detect peer subnet", "error");
+    }
+}
+
+async function runSetupProxyCheck() {
+    const input = document.getElementById("setup-trusted-proxies");
+    const statusEl = document.getElementById("setup-proxy-status");
+    const box = document.getElementById("setup-proxy-results");
+    if (!input || !statusEl || !box) return;
+    const trust = encodeURIComponent(input.value.trim());
+    statusEl.textContent = "Testing...";
+    box.replaceChildren();
+    try {
+        const res = await fetch(`/api/setup/proxy-check?trust=${trust}&spoofProbe=1`, {
+            headers: { "X-Forwarded-For": "198.51.100.77" }
+        });
+        const data = await res.json();
+        if (!res.ok) {
+            statusEl.textContent = data.detail || "Check failed";
+            return;
+        }
+        if (data.suggestedSubnet) _lastSetupSuggestedSubnet = data.suggestedSubnet;
+        const badge = data.verdict === "pass" ? "PASS" : (data.verdict === "warn" ? "WARN" : "FAIL");
+        statusEl.textContent = `${badge} — Peer: ${data.peerIp || "unknown"} | Client: ${data.resolvedClientIp || "unknown"}`;
+        if (data.envLocked) {
+            const p = document.createElement("div");
+            p.style.color = "#f59e0b";
+            p.textContent = "OMNIBANNER_TRUSTED_PROXIES env var is set and overrides the database setting at runtime.";
+            box.appendChild(p);
+        }
+        (data.checks || []).forEach((chk) => {
+            const row = document.createElement("div");
+            row.style.marginTop = "4px";
+            row.textContent = `[${(chk.status || "").toUpperCase()}] ${chk.label}: ${chk.detail}`;
+            box.appendChild(row);
+        });
+    } catch (e) {
+        statusEl.textContent = "Error running proxy check";
     }
 }
 </script>

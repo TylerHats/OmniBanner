@@ -14,6 +14,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+import zipfile
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, urlparse
@@ -32,6 +33,7 @@ import pyotp
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 from PIL import Image
+from sqlalchemy.dialects import postgresql, sqlite
 
 import auth
 import config_store
@@ -1173,6 +1175,299 @@ class OmniBannerTestSuite(unittest.TestCase):
         )
         with patch.dict(os.environ, {"OMNIBANNER_PUBLIC_URL": ""}):
             self.assertEqual(config_store.resolve_public_base_url(behind_proxy, ""), "https://banners.example.com")
+
+    def test_17_brand_redaction_csp_custom_css_and_text_plain_beacon(self) -> None:
+        self._complete_default_setup()
+        self._login_admin()
+
+        res = self.client.post(
+            "/api/brand",
+            json={
+                "custom_css": "body { opacity: 0.99; }",
+                "allow_proxy_auth": True,
+                "proxy_auth_header": "X-Secret-Proxy-User",
+                "trusted_proxy_ips": "10.0.0.0/8",
+                "proxy_admin_groups": "secret-admins",
+            },
+        )
+        self.assertEqual(res.status_code, 200)
+        admin_brand = self.client.get("/api/brand").json()
+        self.assertTrue(admin_brand["allow_proxy_auth"])
+        self.assertEqual(admin_brand["proxy_auth_header"], "X-Secret-Proxy-User")
+        self.assertEqual(admin_brand["trusted_proxy_ips"], "10.0.0.0/8")
+
+        self.client.post("/api/logout")
+        anon_brand = self.client.get("/api/brand").json()
+        for sensitive_key in (
+            "allow_proxy_auth",
+            "proxy_auth_header",
+            "proxy_auth_groups_header",
+            "trusted_proxy_ips",
+            "proxy_admin_groups",
+            "proxy_editor_groups",
+        ):
+            self.assertNotIn(sensitive_key, anon_brand)
+
+        css_resp = self.client.get("/api/brand/custom.css")
+        self.assertEqual(css_resp.status_code, 200)
+        self.assertIn("text/css", css_resp.headers.get("content-type", ""))
+        self.assertEqual(css_resp.headers.get("x-content-type-options"), "nosniff")
+        self.assertIn("0.99", css_resp.text)
+
+        login_resp = self.client.get("/login")
+        self.assertEqual(login_resp.status_code, 200)
+        self.assertIn("Content-Security-Policy", login_resp.headers)
+        self.assertIn("/api/brand/custom.css", login_resp.text)
+        self.assertNotIn("opacity: 0.99", login_resp.text)
+
+        beacon_resp = self.client.post(
+            "/api/public/banner/1/event",
+            content=json.dumps({"event": "view", "domain": "beacon.example.com"}),
+            headers={"Content-Type": "text/plain"},
+        )
+        self.assertEqual(beacon_resp.status_code, 200)
+        self.assertTrue(beacon_resp.json()["success"])
+
+    def test_18_totp_reauth_and_https_cookie_fallback(self) -> None:
+        self._complete_default_setup()
+
+        # Login with Host matching OMNIBANNER_PUBLIC_URL sets Secure cookie even behind HTTP proxy
+        login_res = self.client.post(
+            "/api/login-step1",
+            json={"username": "admin", "password": "VeryLongSecurePassword!" * 4},
+            headers={"Host": "banners.test.local"},
+        )
+        self.assertEqual(login_res.status_code, 200)
+        self.assertIn("secure", login_res.headers.get("set-cookie", "").lower())
+
+        # Re-login on testserver so TestClient retains HTTP cookie
+        self._login_admin()
+        secret1 = auth.generate_totp_secret()
+        code1 = pyotp.TOTP(secret1).now()
+        enable_res = self.client.post("/api/totp/verify", json={"secret": secret1, "code": code1})
+        self.assertEqual(enable_res.status_code, 200)
+
+        # Overwriting active TOTP without current_password/current_code must fail
+        secret2 = auth.generate_totp_secret()
+        code2 = pyotp.TOTP(secret2).now()
+        denied = self.client.post("/api/totp/verify", json={"secret": secret2, "code": code2})
+        self.assertEqual(denied.status_code, 403)
+
+        # Providing current_password authorizes TOTP reconfiguration
+        allowed = self.client.post(
+            "/api/totp/verify",
+            json={
+                "secret": secret2,
+                "code": code2,
+                "current_password": "VeryLongSecurePassword!" * 4,
+            },
+        )
+        self.assertEqual(allowed.status_code, 200)
+
+    def test_19_oobe_proxy_check_and_db_trusted_proxy_sync(self) -> None:
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("OMNIBANNER_TRUSTED_PROXIES", None)
+
+            pre_bad = self.client.get("/api/setup/proxy-check?trust=2")
+            self.assertEqual(pre_bad.status_code, 200)
+            self.assertFalse(pre_bad.json()["candidateValid"])
+            self.assertEqual(pre_bad.json()["verdict"], "fail")
+
+            pre_ok = self.client.get(
+                "/api/setup/proxy-check?trust=uniquelocal&spoofProbe=1",
+                headers={"X-Forwarded-For": "198.51.100.77"},
+            )
+            self.assertEqual(pre_ok.status_code, 200)
+            self.assertTrue(pre_ok.json()["candidateValid"])
+            self.assertTrue(pre_ok.json()["spoofProbePassed"])
+
+            setup_res = self.client.post(
+                "/api/setup",
+                json={
+                    "app_name": "Proxy OOBE",
+                    "auth_mode": "credentials",
+                    "admin_username": "admin",
+                    "admin_password": "VeryLongSecurePassword!" * 4,
+                    "trusted_proxy_ips": "uniquelocal",
+                },
+            )
+            self.assertEqual(setup_res.status_code, 200)
+            self.assertEqual(main.netutil.trusted_proxies_setting(), "uniquelocal")
+            self.assertTrue(main.netutil.is_trusted_proxy_ip("172.18.0.5", main.netutil.trusted_proxies_setting()))
+
+            # Post-setup lock
+            locked = self.client.get("/api/setup/proxy-check")
+            self.assertEqual(locked.status_code, 403)
+
+            # Admin proxy-check requires admin
+            unauth = self.client.get("/api/admin/proxy-check")
+            self.assertEqual(unauth.status_code, 401)
+            self._login_admin()
+            adm = self.client.get("/api/admin/proxy-check?trust=uniquelocal")
+            self.assertEqual(adm.status_code, 200)
+            self.assertEqual(adm.json()["evaluatedTrust"], "uniquelocal")
+
+    def test_20_postgres_dialect_migration_ddl(self) -> None:
+        pg_dialect = postgresql.dialect()
+        sq_dialect = sqlite.dialect()
+
+        self.assertEqual(
+            database._column_sql_type(database.User.__table__.c.created_at, dialect=pg_dialect),
+            "TIMESTAMP WITHOUT TIME ZONE",
+        )
+        self.assertEqual(database._column_sql_type(database.User.__table__.c.created_at, dialect=None), "TIMESTAMP")
+        self.assertEqual(database._column_sql_type(database.User.__table__.c.created_at, dialect=sq_dialect), "DATETIME")
+
+        self.assertEqual(
+            database._column_default_sql(database.OIDCProvider.__table__.c.enabled, dialect=pg_dialect),
+            " DEFAULT TRUE",
+        )
+        self.assertEqual(
+            database._column_default_sql(database.OIDCProvider.__table__.c.end_session_logout, dialect=pg_dialect),
+            " DEFAULT FALSE",
+        )
+        self.assertEqual(
+            database._column_default_sql(database.OIDCProvider.__table__.c.enabled, dialect=None),
+            " DEFAULT TRUE",
+        )
+        self.assertEqual(
+            database._column_default_sql(database.OIDCProvider.__table__.c.enabled, dialect=sq_dialect),
+            " DEFAULT 1",
+        )
+        self.assertEqual(
+            database._column_default_sql(database.Notice.__table__.c.priority, dialect=pg_dialect),
+            " DEFAULT 10",
+        )
+
+        with patch.dict(os.environ, {"OMNIBANNER_DATABASE_URL": "postgres://user:pass@db.local:5432/omnibanner"}):
+            self.assertEqual(
+                database._resolve_database_url(),
+                "postgresql+psycopg://user:pass@db.local:5432/omnibanner",
+            )
+
+        executed_sql: list[str] = []
+        fake_conn = MagicMock()
+        fake_conn.dialect = pg_dialect
+        fake_conn.execute.side_effect = lambda stmt: executed_sql.append(str(stmt))
+        fake_cm = MagicMock()
+        fake_cm.__enter__.return_value = fake_conn
+        fake_cm.__exit__.return_value = False
+        fake_engine = MagicMock()
+        fake_engine.dialect = pg_dialect
+        fake_engine.begin.return_value = fake_cm
+
+        fake_inspector = MagicMock()
+        fake_inspector.get_table_names.return_value = ["users", "oidc_providers", "notices"]
+        fake_inspector.get_columns.side_effect = lambda tbl: (
+            [{"name": "id"}, {"name": "text"}] if tbl == "notices" else [{"name": "id"}]
+        )
+
+        with patch.object(database, "inspect", return_value=fake_inspector):
+            database.run_schema_migrations(fake_engine)
+
+        alter_stmts = [s for s in executed_sql if s.startswith("ALTER TABLE ")]
+        self.assertGreater(len(alter_stmts), 10)
+        for stmt in alter_stmts:
+            self.assertNotIn(" DATETIME", stmt)
+            if " BOOLEAN " in stmt and " DEFAULT " in stmt:
+                self.assertTrue(stmt.endswith("DEFAULT TRUE") or stmt.endswith("DEFAULT FALSE"), stmt)
+                self.assertFalse(stmt.endswith("DEFAULT 1") or stmt.endswith("DEFAULT 0"), stmt)
+        self.assertTrue(any('UPDATE "notices" SET "banner_text" = "text"' in s for s in executed_sql))
+
+    def test_21_public_banners_audience_aware_flag_and_wp_zip_cache_safety(self) -> None:
+        self._complete_default_setup()
+        self._login_admin()
+
+        now = database.utcnow()
+        start = (now - timedelta(hours=1)).isoformat() + "Z"
+        end = (now + timedelta(hours=2)).isoformat() + "Z"
+
+        res_all = self.client.post(
+            "/api/notices",
+            json={
+                "title": "Public All",
+                "banner_text": "Visible to everyone",
+                "enabled": True,
+                "audience": "all",
+                "target_type": "all",
+                "scheduled_start": start,
+                "scheduled_end": end,
+            },
+        )
+        self.assertEqual(res_all.status_code, 200)
+        all_id = res_all.json()["id"]
+
+        pub_all = self.client.get("/api/public/banners?domain=wp.example.com&audience=guest")
+        self.assertEqual(pub_all.status_code, 200)
+        self.assertEqual(len(pub_all.json()["banners"]), 1)
+        self.assertFalse(pub_all.json()["audience_aware"])
+
+        # Switch to logged_in-only notice; guest payload must stay empty but report audience_aware=True
+        self.assertEqual(self.client.post(f"/api/notices/{all_id}/toggle").status_code, 200)
+        res_members = self.client.post(
+            "/api/notices",
+            json={
+                "title": "Members Only",
+                "banner_text": "Members announcement",
+                "enabled": True,
+                "audience": "logged_in",
+                "target_type": "all",
+                "scheduled_start": start,
+                "scheduled_end": end,
+            },
+        )
+        self.assertEqual(res_members.status_code, 200)
+
+        pub_guest = self.client.get("/api/public/banners?domain=wp.example.com&audience=guest")
+        self.assertEqual(pub_guest.status_code, 200)
+        self.assertEqual(pub_guest.json()["banners"], [])
+        self.assertTrue(pub_guest.json()["audience_aware"])
+
+        pub_member = self.client.get("/api/public/banners?domain=wp.example.com&audience=logged_in")
+        self.assertEqual(pub_member.status_code, 200)
+        self.assertEqual(len(pub_member.json()["banners"]), 1)
+        self.assertTrue(pub_member.json()["audience_aware"])
+
+        repo_root = os.path.dirname(SERVICE_DIR)
+        zip_path = os.path.join(repo_root, "omnibanner.zip")
+        wp_dir = os.path.join(repo_root, "wp-plugin")
+        self.assertTrue(os.path.isfile(zip_path))
+
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            names = set(zf.namelist())
+            for rel in ("omnibanner.php", "assets/banner.js", "uninstall.php", "readme.txt"):
+                arc = f"omnibanner/{rel}"
+                self.assertIn(arc, names)
+                with open(os.path.join(wp_dir, rel), "rb") as disk_fh:
+                    self.assertEqual(zf.read(arc), disk_fh.read(), f"omnibanner.zip stale for {rel}")
+
+            php_src = zf.read("omnibanner/omnibanner.php").decode("utf-8")
+            js_src = zf.read("omnibanner/assets/banner.js").decode("utf-8")
+            uninstall_src = zf.read("omnibanner/uninstall.php").decode("utf-8")
+
+        conf_start = php_src.index("wp_localize_script('omnibanner-frontend-js', 'OmniBannerConf'")
+        conf_end = php_src.index("));", conf_start)
+        conf_block = php_src[conf_start:conf_end]
+        self.assertNotIn("is_logged_in", conf_block)
+        self.assertNotIn("user_roles", conf_block)
+        self.assertIn("ajax_url", conf_block)
+
+        for required_hook in (
+            "omnibanner_scheduled_heartbeat",
+            "omnibanner_six_hourly",
+            "omnibanner_visitor_context",
+            "omnibanner_logged_in",
+            "register_activation_hook",
+            "register_deactivation_hook",
+        ):
+            self.assertIn(required_hook, php_src)
+
+        self.assertIn("omnibanner_scheduled_heartbeat", uninstall_src)
+        self.assertIn("omnibanner_visitor_context", js_src)
+        self.assertIn("audience_aware", js_src)
+        self.assertIn("omnibanner_logged_in", js_src)
+        self.assertNotIn("OmniBannerConf.is_logged_in", js_src)
+        self.assertNotIn("OmniBannerConf.user_roles", js_src)
 
 
 if __name__ == "__main__":

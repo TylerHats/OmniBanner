@@ -1456,6 +1456,41 @@
         } catch (err) { showToast(err.message, "error"); }
     };
 
+    window.runAdminProxyCheck = async function () {
+        const trustInput = document.getElementById("policy-trusted-proxies");
+        const box = document.getElementById("admin-proxy-check-results");
+        if (!trustInput || !box) return;
+        box.textContent = "Testing reverse proxy setup...";
+        try {
+            const trust = encodeURIComponent(trustInput.value.trim());
+            const res = await fetch(`/api/admin/proxy-check?trust=${trust}&spoofProbe=1`, {
+                headers: { "X-Forwarded-For": "198.51.100.77" }
+            });
+            const data = await res.json();
+            if (!res.ok) {
+                box.textContent = data.detail || "Proxy check failed";
+                return;
+            }
+            box.replaceChildren();
+            const summary = document.createElement("div");
+            summary.style.fontWeight = "600";
+            summary.textContent = `${(data.verdict || "pass").toUpperCase()} — Peer: ${data.peerIp || "unknown"} | Resolved client: ${data.resolvedClientIp || "unknown"} | Suggested subnet: ${data.suggestedSubnet || "N/A"}`;
+            box.appendChild(summary);
+            if (data.envLocked) {
+                const warn = document.createElement("div");
+                warn.textContent = "Note: OMNIBANNER_TRUSTED_PROXIES environment variable overrides DB config.";
+                box.appendChild(warn);
+            }
+            (data.checks || []).forEach((chk) => {
+                const line = document.createElement("div");
+                line.textContent = `[${(chk.status || "").toUpperCase()}] ${chk.label}: ${chk.detail}`;
+                box.appendChild(line);
+            });
+        } catch (err) {
+            box.textContent = err.message || "Proxy check error";
+        }
+    };
+
     window.loadAuditLogs = async function () {
         try {
             const logs = await apiJson("/api/audit-logs?limit=50");
