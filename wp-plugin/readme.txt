@@ -4,7 +4,7 @@ Tags: banner, announcement, maintenance, uptime kuma, notification
 Requires at least: 5.8
 Tested up to: 6.8
 Requires PHP: 7.4
-Stable tag: 2.1.2
+Stable tag: 2.1.3
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -53,6 +53,9 @@ No. WordPress outputs static script configuration for the OmniBanner endpoint, a
 No. Nothing is sent externally until you connect your own self-hosted OmniBanner server.
 
 == Changelog ==
+
+= 2.1.3 =
+* Maintenance release keeping the plugin version in step with the OmniBanner 2.1.3 server (removes build-time `pip` and `ensurepip` from the Docker runtime image to resolve `CVE-2025-47273`). No functional changes to the plugin.
 
 = 2.1.2 =
 * Added 6-hourly WP-Cron scheduled heartbeat (`omnibanner_scheduled_heartbeat`) with clean activation/deactivation/uninstall hooks.
