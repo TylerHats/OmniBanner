@@ -969,10 +969,10 @@ class OmniBannerTestSuite(unittest.TestCase):
         manifest = manifest_res.json()
         self.assertEqual(manifest["slug"], "omnibanner")
         self.assertEqual(manifest["plugin"], "omnibanner/omnibanner.php")
-        self.assertEqual(manifest["version"], "2.1.1")
+        self.assertEqual(manifest["version"], "2.1.2")
         self.assertRegex(manifest["sha256"], r"^[a-f0-9]{64}$")
         self.assertTrue(manifest["download_url"].endswith("/api/public/plugin/download"))
-        self.assertIn("2.1.1", manifest["sections"]["changelog"])
+        self.assertIn("2.1.2", manifest["sections"]["changelog"])
 
         pkg_res = self.client.get("/api/public/plugin/download")
         self.assertEqual(pkg_res.status_code, 200)
@@ -1004,7 +1004,7 @@ class OmniBannerTestSuite(unittest.TestCase):
 
         sites_before = self.client.get("/api/sites").json()
         target_before = next(s for s in sites_before if s["domain"] == "wp-upd.example.com")
-        self.assertEqual(target_before["latest_plugin_version"], "2.1.1")
+        self.assertEqual(target_before["latest_plugin_version"], "2.1.2")
         self.assertTrue(target_before["update_available"])
 
         hb = self.client.post(
@@ -1014,7 +1014,7 @@ class OmniBannerTestSuite(unittest.TestCase):
                 "domain": "wp-upd.example.com",
                 "site_url": "https://wp-upd.example.com",
                 "wp_version": "6.8",
-                "plugin_version": "2.1.1",
+                "plugin_version": "2.1.2",
             },
         )
         self.assertEqual(hb.status_code, 200)
