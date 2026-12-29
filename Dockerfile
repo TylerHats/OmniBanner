@@ -7,6 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PORT=8000
 
 WORKDIR /app
+LABEL org.opencontainers.image.licenses="AGPL-3.0-or-later"
 
 # Pull in Debian security updates that land between upstream base-image rebuilds
 # (e.g. openssl, glibc, zstd).

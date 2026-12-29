@@ -173,5 +173,18 @@ php -l wp-plugin/omnibanner.php
 
 ---
 
+## License
+
+Copyright (C) 2026 Tyler Hatfield.
+
+OmniBanner uses split licensing so the WordPress plugin stays fully compatible with the WordPress ecosystem:
+
+- **Server (`service/`) & Docker image:** **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)** — see [LICENSE](LICENSE).
+- **WordPress plugin (`wp-plugin/`):** **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see [wp-plugin/LICENSE](wp-plugin/LICENSE).
+
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party dependency licenses.
+
+---
+
 ### How this project is built:
 _I'm not a classically trained developer. I'm more of a project architect and manager. I work with several AI agents to build out code bases, fix bugs and maintain my projects. I take great care in their design, testing and hardening, though my lack of a traditional software background may show from time to time, so I appreciate all feedback! Everything I post in issues, PRs, emails or chat messages is written directly by me, never an agent._
